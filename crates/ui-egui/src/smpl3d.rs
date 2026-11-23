@@ -393,7 +393,7 @@ pub fn projects_dir() -> std::path::PathBuf {
     #[cfg(not(test))]
     {
         let home = std::env::var("HOME").unwrap_or_default();
-        std::path::Path::new(&home).join("custom scripts/projects/Smpl3D/Projects")
+        std::path::Path::new(&home).join("custom scripts/Smpl3D/Projects")
     }
 }
 
