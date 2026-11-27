@@ -3585,12 +3585,17 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // Smpl3D: a click away from the moved bodies finishes Move: applied when it moved anything,
     // otherwise just closed.
-    if matches!(d.kind, Kind::Move { .. } | Kind::Extrude { .. } | Kind::Fillet { .. } | Kind::OffsetFaces { .. }) && crate::smpl3d::take_click_away() {
-        let wanted = if matches!(d.kind, Kind::Move { .. }) { crate::dialogs_move::moves_anything(app, &d) } else { ok_enabled };
-        if wanted {
+    if (matches!(d.kind, Kind::Move { .. }) || crate::smpl3d::finishes_on_click_away(&d.kind)) && crate::smpl3d::take_click_away() {
+        // Move that moved nothing just closes; any other tool is made when it can be, and a
+        // click on nothing before then leaves it open to finish its picks.
+        if matches!(d.kind, Kind::Move { .. }) {
+            if crate::dialogs_move::moves_anything(app, &d) {
+                ok = true;
+            } else {
+                cancel = true;
+            }
+        } else if ok_enabled {
             ok = true;
-        } else {
-            cancel = true;
         }
     }
     if !preset_prompt && !report_active && esc && !app.esc_handled && escape_routed_here {
@@ -4108,7 +4113,19 @@ pub fn look_at_sketch_again(app: &mut SolveApp) {
 fn look_at_sketch_from(app: &mut SolveApp, again: bool) {
     let st = app.session.world_state();
     if let Some(ss) = app.session.active_sketch.and_then(|id| st.sketch(id)) {
-        let n = facing(app, ss.plane.normal(), again);
+        // Smpl3D: a sketch on an upright plane (Front, Right, a wall) is seen from the side the
+        // view is already on, with the world's up kept up. Squaring the sketch's own axes turned
+        // the whole model upside down on the Front plane, whose sketch y runs down (−Z).
+        let normal = ss.plane.normal();
+        if app.preferences.shapr_tools && normal.dot(app.cam.up_dir()).abs() < 1e-3 {
+            let side = if app.cam.back().dot(normal) >= 0.0 { normal } else { -normal };
+            let n = if again && app.cam.back().dot(side) > 0.999 { -side } else { side };
+            let mut to = app.cam.looking_from(n);
+            to.roll = 0.0;
+            app.animate_to(onto_sketch(to, ss));
+            return;
+        }
+        let n = facing(app, normal, again);
         let to = square_sketch_axes(app.cam.looking_from(n), ss.plane.x, ss.plane.y);
         app.animate_to(onto_sketch(to, ss));
     }

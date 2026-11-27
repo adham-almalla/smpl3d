@@ -2441,7 +2441,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, other_sketch_points: bool, 
     let (o, d) = proj.ray(pos);
     // MID is an idle sketch selection target. Tools and dialogs keep their existing picks.
     // Put it before a materialized helper point so later constraints still refer to the edge.
+    // Smpl3D: a click on the middle of a line takes the line, not a hidden midpoint; the
+    // drawing and dimension tools still snap to midpoints.
     if include_midpoints
+        && !app.preferences.shapr_tools
         && app.tool.is_none()
         && app.dialog.is_none()
         && let Some(ss) = s.active_sketch.and_then(|sid| st.sketch(sid))
@@ -2638,6 +2641,18 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, other_sketch_points: bool, 
     }
     let hidden_from = cap.or(bestf.as_ref().map(|(t, _)| *t));
     let slack = scene_pick_slack(app);
+    // Smpl3D: a finished sketch's lines are hidden by the bodies in front of them, as they are
+    // drawn; a sweep's path inside the solid it made no longer takes a click on that solid.
+    if app.preferences.shapr_tools
+        && !through
+        && !all
+        && let Some(t) = hidden_from
+    {
+        hits.retain(|h| match h {
+            Hit::SketchCurve { sketch, point, .. } if s.active_sketch != Some(*sketch) => (*point - o).dot(d) <= t + slack * 4.0,
+            _ => true,
+        });
+    }
     // Wireframe draws no faces, so nothing hides an edge or a vertex. `slack` is the body's own:
     // what counts as lying on the face in front depends on how coarsely that body is meshed.
     let wireframe = app.ui.visual_style == 2;
@@ -2704,8 +2719,6 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, other_sketch_points: bool, 
             bestv.offer(dd, Hit::Vertex { body: String::new(), point: Vec3::ZERO });
         }
     }
-    hits.extend(bestv.hits());
-    hits.extend(beste.hits());
     // Origin axes.
     let size = origin_size(app.cam.half_height());
     let mut besta = Near::new(all);
@@ -2729,7 +2742,19 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, other_sketch_points: bool, 
             }
         }
     }
-    hits.extend(besta.hits());
+    // Smpl3D: a tool asking for an axis (a pattern's direction, a revolve's axis) takes the
+    // drawn axis under the pointer before a body edge lying along it. Measure keeps the edge.
+    let axes_first = app.preferences.shapr_tools
+        && app.dialog.as_ref().filter(|d| !matches!(d.kind, crate::dialogs::Kind::Measure { .. })).and_then(|d| d.active_input()).is_some_and(|i| i.accept & crate::selection::AXES != 0);
+    if axes_first {
+        hits.extend(besta.hits());
+        hits.extend(bestv.hits());
+        hits.extend(beste.hits());
+    } else {
+        hits.extend(bestv.hits());
+        hits.extend(beste.hits());
+        hits.extend(besta.hits());
+    }
     // Surfaces by depth: profiles (slightly preferred over a face they lie on), faces, planes.
     let mut surf: Vec<(f64, Hit)> = Vec::new();
     let mut bestp: Option<(f64, f64, Hit)> = None;
@@ -4685,6 +4710,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // Smpl3D: a click off the moved bodies finishes Move and selects what it was on.
             } else if app.dialog.as_ref().is_some_and(|d| d.wants_picks()) {
                 if let Some((hit, Some(sel))) = cand {
+                    dialog_pick(app, &hit, sel);
+                } else if let Some((hit, sel)) = crate::smpl3d::advance_pick(app, &hits) {
+                    // Smpl3D: on to the tool's next field (Sweep's path after its profile).
                     dialog_pick(app, &hit, sel);
                 } else if let Some(mut dialog) = app.dialog.take() {
                     // A sketch clicked for a pattern's or Mirror's objects: say why it is not taken (#10057).
@@ -9375,6 +9403,8 @@ mod tests {
     #[test]
     fn midpoint_picking_cache_follows_tool_lifecycle() {
         let mut h = crate::scenario::Harness::new();
+        // Idle MID targets belong to the ribbon layout; Smpl3D's click on a line's middle takes the line.
+        h.app.preferences.shapr_tools = false;
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.app.run("sketch.line", json!({"points":[[10,10],[30,10]],"infer":false})).unwrap();
         h.call("ui.view", json!({"view":"top"}));

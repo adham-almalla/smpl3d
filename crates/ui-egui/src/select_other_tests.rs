@@ -344,6 +344,8 @@ fn rows_name_points_by_their_curves() {
 #[test]
 fn a_dense_spot_is_capped_per_kind_and_reports_the_total() {
     let mut h = Harness::new();
+    // Idle MID targets belong to the ribbon layout; Smpl3D's click on a line's middle takes the line.
+    h.app.preferences.shapr_tools = false;
     h.app.set_origin_shown(false);
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     // Thirty overlapping lines and their MID targets each exceed the per-kind cap.
@@ -370,6 +372,8 @@ fn a_dense_spot_is_capped_per_kind_and_reports_the_total() {
 #[test]
 fn overlapping_midpoints_can_be_selected_individually_without_creating_points() {
     let (mut h, _) = two_lines();
+    // Idle MID targets belong to the ribbon layout; Smpl3D's click on a line's middle takes the line.
+    h.app.preferences.shapr_tools = false;
     let at = h.call("ui.at", json!({"sketch":[10,10]}))["result"].clone();
     let before = h.app.session.doc.to_json();
     let undo = h.app.session.undo.len();

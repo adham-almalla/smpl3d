@@ -63,9 +63,7 @@ pub fn click_away_from_move(app: &mut SolveApp, sel: Option<smpl3d_engine::Sel>,
     }
     // A pull tool (Extrude, Fillet, Offset Face) that is not editing a feature: a click on an
     // empty spot finishes it, as pressing Enter would. A click on geometry stays the tool's.
-    let pull = |d: &&crate::dialogs::Dialog| {
-        d.editing.is_none() && matches!(d.kind, crate::dialogs::Kind::Extrude { .. } | crate::dialogs::Kind::Fillet { .. } | crate::dialogs::Kind::OffsetFaces { .. })
-    };
+    let pull = |d: &&crate::dialogs::Dialog| d.editing.is_none() && finishes_on_click_away(&d.kind);
     if empty && app.dialog.as_ref().filter(pull).is_some() {
         CLICK_AWAY.with(|c| *c.borrow_mut() = Some((false, None)));
         return true;
@@ -104,6 +102,53 @@ pub fn take_click_away() -> bool {
         }
         _ => false,
     })
+}
+
+/// The modelling tools a click on nothing finishes, as Enter would: the pulls, and the tools
+/// that make a body from picks. Tools that measure, place or edit a sketch keep such a click.
+pub fn finishes_on_click_away(kind: &crate::dialogs::Kind) -> bool {
+    use crate::dialogs::Kind;
+    matches!(
+        kind,
+        Kind::Extrude { .. }
+            | Kind::Revolve { .. }
+            | Kind::Fillet { .. }
+            | Kind::OffsetFaces { .. }
+            | Kind::Shell { .. }
+            | Kind::Sweep { .. }
+            | Kind::Loft { .. }
+            | Kind::Mirror
+            | Kind::PatternRect { .. }
+            | Kind::PatternCirc { .. }
+            | Kind::Combine { .. }
+    )
+}
+
+/// The picks a tool asks for one after another (Sweep's profile, then its path): a click the
+/// field being filled can't take, on something the next empty field can, fills that one and
+/// moves on, as if that field had been clicked first. Only forward, and only once every field
+/// before it has something, so a tool's optional fields are never filled by a stray click.
+pub fn advance_pick(app: &mut SolveApp, hits: &[crate::viewport::Hit]) -> Option<(crate::viewport::Hit, smpl3d_engine::Sel)> {
+    if !app.preferences.shapr_tools {
+        return None;
+    }
+    let d = app.dialog.as_ref()?;
+    let was = d.active;
+    if d.inputs.get(was).is_none_or(|i| i.items.is_empty()) {
+        return None;
+    }
+    let next = (was + 1..d.inputs.len()).find(|i| d.inputs.get(*i).is_some_and(|inp| inp.items.is_empty()))?;
+    if d.inputs.iter().take(next).any(|i| i.items.is_empty()) {
+        return None;
+    }
+    app.dialog.as_mut()?.active = next;
+    let found = crate::viewport::candidate(app, hits);
+    if found.is_none()
+        && let Some(d) = app.dialog.as_mut()
+    {
+        d.active = was;
+    }
+    found
 }
 
 /// A click away is still waiting for its tool to close: the window keeps drawing until it has,
@@ -909,6 +954,80 @@ mod tests {
         h.settle();
         assert!(h.app.dialog.is_none(), "the click on nothing closed Extrude");
         assert_eq!(h.app.session.doc.features.len(), features + 1, "and made it");
+    }
+
+    /// A tool's picks run on like Shapr3D's: Sweep takes its path straight after its profile
+    /// (the Path field needn't be clicked first) and a click on nothing makes the sweep. The
+    /// path then lies inside the solid it made: a click on that solid takes its face, not the
+    /// hidden line. A pattern asked for a direction takes the X axis where a body edge lies
+    /// along it, and in a sketch a click on the middle of a line takes the line.
+    #[test]
+    fn tools_pick_like_shapr3d() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for (cmd, p) in [
+            ("sketch.create", json!({"plane": "XY"})),
+            ("sketch.circle.center", json!({"center": [0, 0], "radius": 3})),
+            ("sketch.finish", json!({})),
+            // On the Front plane sketch y runs down: (0, −25) is 25 mm up.
+            ("sketch.create", json!({"plane": "XZ"})),
+            ("sketch.line", json!({"points": [[0, 0], [0, -25]]})),
+            ("sketch.finish", json!({})),
+            ("select.clear", json!({})),
+        ] {
+            h.app.run(cmd, p).unwrap();
+        }
+        h.settle();
+        h.call("ui.view", json!({"view": "home"}));
+        h.frames(10);
+        h.app.start("solid.sweep");
+        h.frames(2);
+        h.step(&json!({"click": {"world": [1.5, -1.5, 0]}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"world": [0, 0, 18]}})).unwrap();
+        h.frames(2);
+        let d = h.app.dialog.as_ref().expect("Sweep is open");
+        assert!(d.inputs.first().is_some_and(|i| i.items.len() == 1) && d.inputs.get(1).is_some_and(|i| i.items.len() == 1), "profile then path: {:?}", d.inputs.iter().map(|i| i.items.clone()).collect::<Vec<_>>());
+        let features = h.app.session.doc.features.len();
+        let far = h.at(&json!({"world": [0, 0, 18]})).unwrap();
+        h.step(&json!({"click": [far[0] - 300.0, far[1] + 150.0]})).unwrap();
+        h.frames(12);
+        h.settle();
+        assert!(h.app.dialog.is_none(), "the click on nothing closed Sweep");
+        assert_eq!(h.app.session.doc.features.len(), features + 1, "and made it");
+        h.step(&json!({"click": {"world": [0, -3, 12]}})).unwrap();
+        h.frames(2);
+        // A round wall is often two half faces: both are picked.
+        assert!(
+            !h.app.session.selection.is_empty() && h.app.session.selection.iter().all(|x| matches!(x, Sel::Face { .. })),
+            "the solid, not the path inside it: {:?}",
+            h.app.session.selection
+        );
+
+        // The X axis before an edge along it.
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+        h.settle();
+        h.app.session.selection = vec![Sel::Body { name: "Block".into() }];
+        h.app.start("solid.pattern.rectangular");
+        h.frames(3);
+        h.step(&json!({"click": {"axis": "X"}})).unwrap();
+        h.frames(2);
+        let d = h.app.dialog.as_ref().expect("Pattern is open");
+        assert!(matches!(d.inputs.get(1).map(|i| i.items.as_slice()), Some([Sel::Axis { name }]) if name == "X"), "{:?}", d.inputs.get(1).map(|i| &i.items));
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(2);
+
+        // A line's middle in a sketch.
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[60, 0], [100, 0]]})).unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
+        h.settle();
+        h.call("ui.view", json!({"view": "top"}));
+        h.call("ui.view", json!({"view": "fit"}));
+        h.frames(10);
+        h.step(&json!({"click": {"world": [80, 0, 0]}})).unwrap();
+        h.frames(2);
+        assert!(matches!(h.app.session.selection.as_slice(), [Sel::SketchCurve { .. }]), "{:?}", h.app.session.selection);
     }
 
     /// A hole picked by its wall can be resized and moved: the grow-or-shrink arrow shows for

@@ -97,6 +97,8 @@ fn the_viewport_menu_looks_at_a_plane_under_the_cursor() {
 fn look_at_squares_a_vertical_sketch_to_the_screen() {
     let mut h = Harness::new();
     h.app.home.open = false;
+    // The ribbon layout's rule; Smpl3D keeps the world upright instead (below).
+    h.app.preferences.shapr_tools = false;
     h.app.preferences.look_at_anim = false;
     h.app.run("sketch.create", json!({"plane": "XZ", "name": "Wall"})).unwrap();
     h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]})).unwrap();
@@ -106,6 +108,34 @@ fn look_at_squares_a_vertical_sketch_to_the_screen() {
     assert!((back.cross(plane.normal())).len() < 1e-6, "facing the sketch: back={back:?} n={:?}", plane.normal());
     assert!(right.dot(plane.x).abs() > 0.999, "sketch x to the right: right={right:?} x={:?}", plane.x);
     assert!(up.dot(plane.y) > 0.999, "sketch y upright: up={up:?} y={:?}", plane.y);
+}
+
+/// Smpl3D: Look At on a sketch on the Front plane keeps Z up on screen and looks from the side
+/// the view was on (the front, from the home view); pressed again it looks from the back, still
+/// upright. Squaring the sketch's axes had turned the model upside down (Front's sketch y is −Z).
+#[test]
+fn look_at_an_upright_sketch_keeps_the_model_upright() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.look_at_anim = false;
+    h.call("ui.view", json!({"view": "home"}));
+    h.settle();
+    let before = h.app.cam.back();
+    h.app.run("sketch.create", json!({"plane": "XZ", "name": "Wall"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]})).unwrap();
+    for again in [false, true] {
+        if again {
+            crate::dialogs::look_at_sketch_again(&mut h.app);
+        } else {
+            crate::dialogs::look_at_sketch(&mut h.app);
+        }
+        let (_, up, back) = h.app.cam.basis();
+        assert!(back.cross(Vec3::Y).len() < 1e-6, "facing the plane: {back:?}");
+        assert!(up.dot(Vec3::Z) > 0.999, "world up stays up: {up:?}");
+        if !again {
+            assert!(back.dot(before) > 0.0, "from the side the view was on: {back:?} {before:?}");
+        }
+    }
 }
 
 /// #9029: editing a sketch after its component is turned faces the world plane and squares axes.
