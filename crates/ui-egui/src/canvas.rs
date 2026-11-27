@@ -676,6 +676,8 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         if let Ok(l) = span.map(Ok).unwrap_or_else(|| crate::length_input::eval(&app.session.doc, distance, ValueKind::Length))
             && l.is_finite()
             && l.abs() > 1e-9
+            // Smpl3D: one arrow per pull. The taper stays a field under Advanced.
+            && !app.preferences.shapr_tools
             && let Some(e) = (cam_right - n * cam_right.dot(n)).normalized()
         {
             let px = 2.0 * half_height / f64::from(proj.rect.height().max(1.0));
@@ -1120,7 +1122,19 @@ fn drag_arrow(
     let r = ui.interact(area, id, egui::Sense::drag());
     // How far along the arrow the press was short of its end: the drag keeps that gap.
     let grab = id.with("stem grab");
-    if r.drag_started() {
+    // Smpl3D: a drag handed over from the selection's arrow counts from where that was pressed.
+    if id == egui::Id::new("sc_manipulator")
+        && let Some(press) = crate::smpl3d::take_arrow_press()
+    {
+        let gap = along(proj, press, base, n).filter(|g| g.is_finite());
+        ui.data_mut(|d| {
+            if let Some(g) = gap {
+                d.insert_temp(grab, g);
+            } else {
+                d.remove::<f64>(grab);
+            }
+        });
+    } else if r.drag_started() {
         let gap = on_stem.zip(r.interact_pointer_pos()).and_then(|(_, p)| along(proj, p, base, n)).map(|v| v - l);
         ui.data_mut(|d| {
             if let Some(g) = gap.filter(|g| g.is_finite()) {
@@ -1149,7 +1163,9 @@ fn drag_arrow(
     // Using the old distance here made both trail the drag by another frame.
     crate::scenario::publish_handle(if id == egui::Id::new("sc_manipulator") { "arrow" } else { "arrow2" }, ts);
     let hot = r.hovered() || r.dragged();
-    let col = if hot { t.accent } else { t.manipulator };
+    // One colour hot or not: the ring round the tip says it is held (accent blue vanished on a
+    // selected face).
+    let col = t.manipulator;
     arrow(painter, start(ts), ts, col);
     if hot {
         painter.circle_stroke(ts, 8.0, Stroke::new(1.5, col));
@@ -2019,9 +2035,8 @@ fn arrow(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32) {
     }
     let u = v / l;
     let n = vec2(-u.y, u.x);
-    painter.line_segment([a, b], Stroke::new(2.0, col));
-    let head = 11.0f32.min(l * 0.6);
-    painter.add(egui::Shape::convex_polygon(vec![b, b - u * head + n * head * 0.45, b - u * head - n * head * 0.45], col, Stroke::NONE));
+    let _ = (u, n);
+    crate::smpl3d::draw_arrow(painter, a, b, false, col);
 }
 
 #[cfg(test)]

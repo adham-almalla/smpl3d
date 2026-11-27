@@ -434,6 +434,19 @@ mod tests {
         assert!(lock::held_elsewhere(&design, now).is_none());
         lock::remove(&design);
         assert!(!lock::lock_path(&design).exists());
+        // Left on this computer by an app that has since gone (a crash, a force quit): not held.
+        // The same lock held by a process that still runs (this one's parent stands in) is.
+        #[cfg(unix)]
+        {
+            let mut gone = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+            let pid = gone.id();
+            gone.wait().unwrap();
+            lock::write(&design, &lock::Lock { pid, refreshed: now, ..lock::Lock::mine(now) }).unwrap();
+            assert!(lock::held_elsewhere(&design, now).is_none(), "a dead app's lock");
+            lock::write(&design, &lock::Lock { pid: std::os::unix::process::parent_id(), refreshed: now, ..lock::Lock::mine(now) }).unwrap();
+            assert!(lock::held_elsewhere(&design, now).is_some(), "a running app's lock");
+            std::fs::remove_file(lock::lock_path(&design)).unwrap();
+        }
 
         let known = lock::stamp(&design.to_string_lossy()).unwrap();
         assert!(!lock::changed_since(&design.to_string_lossy(), &known));

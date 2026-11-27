@@ -1952,8 +1952,12 @@ pub fn origin_planes(app: &SolveApp) -> Vec<(&'static str, Vec3, [Vec3; 4])> {
     // plane; otherwise only those not hidden one by one. Project is the exception (#10778):
     // its pick takes planes too, but each line a plane gives, an axis already gives, so a
     // hidden Origin stays hidden for it.
-    let reveal = !app.origin_shown() && app.picking_plane() && !app.picking_project_geometry();
-    if !app.origin_shown() && !reveal {
+    // Smpl3D: the three planes stay out of the model's way until one is being picked (a new
+    // sketch's plane), unless this design's Origin was switched on by hand in the Browser.
+    let quiet = app.preferences.shapr_tools && app.session.visibility.origin_hidden.is_none();
+    let hidden = !app.origin_shown() || quiet;
+    let reveal = hidden && app.picking_plane() && !app.picking_project_geometry();
+    if hidden && !reveal {
         return Vec::new();
     }
     origin_quads(origin_size(app.cam.half_height()))
@@ -2708,7 +2712,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, other_sketch_points: bool, 
     for (name, dir) in origin_axes(app) {
         if let (Some(a), Some(b)) = (proj.to_screen(Vec3::ZERO), proj.to_screen(dir * (size * AXIS_LEN))) {
             let dd = seg_dist(pos, a, b);
-            if dd < 5.0 && besta.wants(dd) {
+            // Smpl3D: an axis running inside a body is not what a click on that body's face means.
+            // A tool asking for an axis still gets it.
+            let shown = !app.preferences.shapr_tools || app.dialog.is_some() || visible(ray_segment_closest(o, d, Vec3::ZERO, dir * (size * AXIS_LEN)), slack);
+            if dd < 5.0 && shown && besta.wants(dd) {
                 besta.offer(dd, Hit::Axis { name: name.into() });
             }
         }
@@ -3200,6 +3207,9 @@ fn hit_candidate(app: &SolveApp, h: &Hit) -> Option<(Hit, Sel)> {
         Hit::SketchCurve { sketch, id, .. } if app.session.active_sketch != Some(*sketch) => {
             Some((h.clone(), Sel::ExternalSketchCurve { sketch: *sketch, id: id.clone() }))
         }
+        // Smpl3D: a finished sketch draws no points, so a click in the middle of a circle means
+        // the circle's area, not its unseen centre point.
+        Hit::SketchPoint { .. } if app.preferences.shapr_tools && app.session.active_sketch.is_none() && app.dialog.is_none() && app.tool.is_none() => None,
         Hit::SketchPoint { sketch, id, .. } if app.session.active_sketch != Some(*sketch) => {
             Some((h.clone(), Sel::ExternalSketchPoint { sketch: *sketch, id: id.clone() }))
         }
@@ -4671,6 +4681,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108).
             } else if app.tool.is_some() {
                 crate::tools::on_click(app, &proj, p, mods.shift);
+            } else if crate::smpl3d::click_away_from_move(app, cand.as_ref().and_then(|c| c.1.clone()), hits.is_empty()) {
+                // Smpl3D: a click off the moved bodies finishes Move and selects what it was on.
             } else if app.dialog.as_ref().is_some_and(|d| d.wants_picks()) {
                 if let Some((hit, Some(sel))) = cand {
                     dialog_pick(app, &hit, sel);
@@ -5072,6 +5084,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             && let Some(bx) = app.viewport.boxsel.take()
         {
             box_select(app, &proj, bx, add);
+        }
+        // Smpl3D: a press on a selection arrow hands the drag to that arrow, so the view never
+        // hears it stop. A rubber band left behind would hide everything from the pointer.
+        if !primary_down {
+            app.viewport.boxsel = None;
         }
     } else {
         app.viewport.boxsel = None;
@@ -12191,6 +12208,8 @@ mod grid_plane_tests {
         let mut app = SolveApp::new(smpl3d_engine::Session::default(), crate::Services::default());
         app.ui.show_grid = true;
         app.preferences.grid_follows_view = false;
+        // Smpl3D keeps the origin planes out of the view until one is picked: this design's are on.
+        app.set_origin_shown(true);
         let on = |app: &SolveApp, axis: usize| {
             let points: Vec<[f32; 3]> = build_sketch_scene(app, &projection(app, rect))
                 .under

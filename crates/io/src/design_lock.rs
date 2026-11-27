@@ -137,7 +137,32 @@ pub fn read(path: &Path) -> Option<Lock> {
 
 /// Another app's fresh lock on the design at `path` at `now`: it is open elsewhere.
 pub fn held_elsewhere(path: &Path, now: u64) -> Option<Lock> {
-    read(path).filter(|l| !l.is_mine() && !l.is_stale(now))
+    read(path).filter(|l| !l.is_mine() && !l.is_stale(now) && !l.owner_gone())
+}
+
+impl Lock {
+    /// Written on this computer by a process that no longer runs (the app crashed or was force
+    /// quit): nobody holds the design, so reopening it asks nothing. A lock from another
+    /// computer can't be checked this way and waits out [`STALE_SECS`].
+    pub fn owner_gone(&self) -> bool {
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
+        {
+            if self.host != host_name() {
+                return false;
+            }
+            // `ps -p` exits non-zero when no process has that id.
+            std::process::Command::new("/bin/ps")
+                .args(["-p", &self.pid.to_string(), "-o", "pid="])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .is_ok_and(|o| !o.status.success() && o.stdout.iter().all(u8::is_ascii_whitespace))
+        }
+        #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+        {
+            false
+        }
+    }
 }
 
 /// Write `lock` next to the design at `path`, replacing whatever lock is there. A symbolic link

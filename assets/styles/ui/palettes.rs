@@ -175,7 +175,7 @@ impl Tokens {
             construction_geom: icon_primary(crate::icon_svg::CONSTRUCTION_PRIMARY[0]),
             body: Color32::from_rgb(176, 186, 198),
             body_edge: Color32::from_rgb(40, 44, 52),
-            manipulator: Color32::from_rgb(40, 110, 220),
+            manipulator: Color32::from_rgb(245, 245, 247),
             joint_manipulator: Color32::from_rgb(235, 157, 0),
             joint_axis: Color32::from_rgb(0, 95, 110),
             preview_add: Color32::from_rgb(112, 160, 226),

@@ -1383,6 +1383,9 @@ pub fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     crate::workspace::sync_context(app);
     crate::smpl3d::tick(app);
+    if crate::smpl3d::click_away_pending() {
+        ui.ctx().request_repaint();
+    }
     crate::smpl3d::autosave(app);
     // Smpl3D: the Shapr3D tools palette instead of the ribbon.
     if app.preferences.shapr_tools && !crate::render_workspace::active(app) {

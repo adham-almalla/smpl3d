@@ -1782,7 +1782,10 @@ impl Snapshot {
         app.ui.agent_cursor = self.agent;
         app.autosave_minutes = self.autosave;
         set_autosave(app);
-        app.session.auto_project = self.auto_project;
+        // Smpl3D: with its own tools a sketch started on a face does not copy the face's outline
+        // into the sketch (those lines took clicks meant for the body's edges). Each launch
+        // starts with it off; Sketch › More turns it on for the session.
+        app.session.auto_project = self.auto_project && !app.preferences.shapr_tools;
         app.keymap.custom = self.keys;
         app.toolbar_custom.load(&self.toolbar);
         app.sbox.pinned = self.favourites;

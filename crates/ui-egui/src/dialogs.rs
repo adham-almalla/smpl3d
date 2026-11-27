@@ -3583,6 +3583,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if !preset_prompt && !report_active && enter_applies && app.applying.is_none() && (enter || canvas_enter || (enter_free && nothing_focused)) {
         ok = true;
     }
+    // Smpl3D: a click away from the moved bodies finishes Move: applied when it moved anything,
+    // otherwise just closed.
+    if matches!(d.kind, Kind::Move { .. } | Kind::Extrude { .. } | Kind::Fillet { .. } | Kind::OffsetFaces { .. }) && crate::smpl3d::take_click_away() {
+        let wanted = if matches!(d.kind, Kind::Move { .. }) { crate::dialogs_move::moves_anything(app, &d) } else { ok_enabled };
+        if wanted {
+            ok = true;
+        } else {
+            cancel = true;
+        }
+    }
     if !preset_prompt && !report_active && esc && !app.esc_handled && escape_routed_here {
         app.esc_handled = true;
         cancel = true;

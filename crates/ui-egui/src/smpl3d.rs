@@ -47,9 +47,88 @@ pub fn remember(id: &str) {
     PENDING.with(|p| *p.borrow_mut() = Some((id.to_string(), 0)));
 }
 
+thread_local! {
+    /// A click away from the bodies Move is moving: finish the move, then select what was
+    /// clicked (`None`: nothing, an empty spot). `Some` from the click until the tool has closed.
+    static CLICK_AWAY: RefCell<Option<(bool, Option<smpl3d_engine::Sel>)>> = const { RefCell::new(None) };
+}
+
+/// A plain click in the view while Move is open, as in Shapr3D: on one of the moved bodies it is
+/// the tool's own (a new pivot); anywhere else it finishes the move and selects what was clicked,
+/// so the view is never left taking every click for the tool. Returns whether it took the click.
+pub fn click_away_from_move(app: &mut SolveApp, sel: Option<smpl3d_engine::Sel>, empty: bool) -> bool {
+    use smpl3d_engine::Sel;
+    if !app.preferences.shapr_tools {
+        return false;
+    }
+    // A pull tool (Extrude, Fillet, Offset Face) that is not editing a feature: a click on an
+    // empty spot finishes it, as pressing Enter would. A click on geometry stays the tool's.
+    let pull = |d: &&crate::dialogs::Dialog| {
+        d.editing.is_none() && matches!(d.kind, crate::dialogs::Kind::Extrude { .. } | crate::dialogs::Kind::Fillet { .. } | crate::dialogs::Kind::OffsetFaces { .. })
+    };
+    if empty && app.dialog.as_ref().filter(pull).is_some() {
+        CLICK_AWAY.with(|c| *c.borrow_mut() = Some((false, None)));
+        return true;
+    }
+    // Free Move only: the other move types (Point to Point, Rotate…) pick their points and
+    // axes by clicks on other geometry.
+    let free = |d: &&crate::dialogs::Dialog| matches!(d.kind, crate::dialogs::Kind::Move { mode: crate::dialogs_move::FREE, .. }) && d.editing.is_none();
+    let Some(d) = app.dialog.as_ref().filter(free) else { return false };
+    let moved: Vec<String> = d
+        .inputs
+        .first()
+        .map(|i| i.items.iter().filter_map(|s| if let Sel::Body { name } = s { Some(name.clone()) } else { None }).collect())
+        .unwrap_or_default();
+    // Nothing chosen to move yet: the click is the tool's, to choose it.
+    if moved.is_empty() {
+        return false;
+    }
+    let on_moved = match &sel {
+        Some(Sel::Body { name }) => moved.contains(name),
+        Some(Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. }) => moved.contains(body),
+        _ => false,
+    };
+    if on_moved {
+        return false;
+    }
+    CLICK_AWAY.with(|c| *c.borrow_mut() = Some((false, sel)));
+    true
+}
+
+/// The tool window asks each frame whether a click away wants it finished (once per click).
+pub fn take_click_away() -> bool {
+    CLICK_AWAY.with(|c| match c.borrow_mut().as_mut() {
+        Some((asked, _)) if !*asked => {
+            *asked = true;
+            true
+        }
+        _ => false,
+    })
+}
+
+/// A click away is still waiting for its tool to close: the window keeps drawing until it has,
+/// so what the click chose is selected then and not on the next mouse move or click (which it
+/// would undo).
+pub fn click_away_pending() -> bool {
+    CLICK_AWAY.with(|c| c.borrow().is_some())
+}
+
+/// Once the tool a click away finished has closed: select what that click was on.
+fn select_after_click_away(app: &mut SolveApp) {
+    let waiting = CLICK_AWAY.with(|c| c.borrow().as_ref().is_some_and(|(asked, _)| *asked));
+    if !waiting || app.dialog.is_some() || app.applying.is_some() {
+        return;
+    }
+    let Some((_, sel)) = CLICK_AWAY.with(|c| c.borrow_mut().take()) else { return };
+    let items: Vec<smpl3d_engine::Sel> = sel.into_iter().collect();
+    let _ = app.run("select.set", serde_json::json!({ "items": items, "add": false }));
+}
+
 /// Every frame: start the remembered tool once its sketch is open; forget it if the plane pick
 /// was cancelled.
+/// Also selects what a click away from Move was on, once Move has closed.
 pub fn tick(app: &mut SolveApp) {
+    select_after_click_away(app);
     calibrate_new_image(app);
     if let Some((cmd, bodies)) = SWITCH.with(|s| s.borrow_mut().take()) {
         app.dialog = None;
@@ -113,7 +192,6 @@ const INSPECT: (&str, &[&str]) = ("Insert", &["canvas.insert", "sketch.insert_dx
 const BUTTON: f32 = 40.0;
 /// Columns of tool buttons: two, or three when two would leave the buttons too small to read.
 const COLUMNS: usize = 2;
-const WIDE_COLUMNS: usize = 3;
 /// Below this size a third column is used instead of shrinking the buttons further.
 const SMALL_BUTTON: f32 = 34.0;
 const PAD: f32 = 8.0;
@@ -124,7 +202,7 @@ pub fn palette(app: &mut SolveApp, ui: &mut egui::Ui, area: Rect) {
     let sketching = app.session.active_sketch.is_some();
     let groups: Vec<(&str, &[&str])> =
         if sketching { vec![SKETCH, MODEL, TRANSFORM, COMBINE] } else { vec![SKETCH, MODEL, TRANSFORM, COMBINE, BODIES, INSPECT] };
-    let groups: Vec<(&str, Vec<&'static CommandSpec>)> = groups
+    let mut groups: Vec<(&str, Vec<&'static CommandSpec>)> = groups
         .into_iter()
         .map(|(title, ids)| (title, ids.iter().filter_map(|id| specs().get(id).copied()).collect::<Vec<_>>()))
         .filter(|(_, specs)| !specs.is_empty())
@@ -136,26 +214,36 @@ pub fn palette(app: &mut SolveApp, ui: &mut egui::Ui, area: Rect) {
         _ => None,
     };
     let heading = t.font_micro + 12.0;
-    // Below the view cube, and below the command window when one is open over it.
+    // Below the view cube, and below a tool's window or the sketch panel when one stands over
+    // its column at the right edge.
     let mut top = area.top() + 150.0;
-    if app.dialog.is_some()
-        && let Some(d) = app.viewport.dialog_rect
-        && d.right() > area.right() - 140.0
-    {
-        top = top.max(d.bottom() + 8.0);
+    for panel in [app.viewport.dialog_rect.filter(|_| app.dialog.is_some()), app.viewport.palette_rect.filter(|_| sketching)].into_iter().flatten() {
+        if panel.is_finite() && panel.right() > area.right() - 140.0 {
+            top = top.max(panel.bottom() + 8.0);
+        }
     }
     // Clear of the measurement box at the bottom right (Quick Measure).
     let room = (area.bottom() - top - 100.0).max(120.0);
-    // Shrink the buttons rather than scroll when the window is short.
-    let fixed = PAD * 2.0 + groups.len() as f32 * heading;
-    let fit = |columns: usize| {
+    // It always fits what is left: smaller buttons in more columns first, and when even those
+    // would run off the window, the last groups wait until the panel above has closed (while
+    // sketching, the sketch tools come first, so they are the ones that stay).
+    let fit = |groups: &[(&str, Vec<&'static CommandSpec>)], columns: usize| {
+        let fixed = PAD * 2.0 + groups.len() as f32 * heading;
         let rows: f32 = groups.iter().map(|(_, g)| g.len().div_ceil(columns) as f32).sum();
-        (rows, ((room - fixed) / rows - 2.0).clamp(22.0, BUTTON))
+        (fixed, rows, (room - fixed) / rows.max(1.0) - 2.0)
     };
-    let (columns, (rows, button)) = match fit(COLUMNS) {
-        (_, size) if size < SMALL_BUTTON => (WIDE_COLUMNS, fit(WIDE_COLUMNS)),
-        two => (COLUMNS, two),
-    };
+    const MOST_COLUMNS: usize = 4;
+    const LEAST_BUTTON: f32 = 28.0;
+    while groups.len() > 1 && fit(&groups, MOST_COLUMNS).2 < LEAST_BUTTON {
+        groups.pop();
+    }
+    // Two columns of full-size buttons when they fit; else three, a little smaller; four only
+    // when three would be too small to read.
+    let columns = (COLUMNS..=MOST_COLUMNS)
+        .find(|c| fit(&groups, *c).2 >= if *c == COLUMNS { SMALL_BUTTON } else { LEAST_BUTTON })
+        .unwrap_or(MOST_COLUMNS);
+    let (fixed, rows, size) = fit(&groups, columns);
+    let button = size.clamp(22.0, BUTTON);
     let width = PAD * 2.0 + button * columns as f32 + 2.0 * (columns as f32 - 1.0);
     let height = fixed + rows * (button + 2.0);
     let rect = Rect::from_min_size(pos2(area.right() - width - 12.0, top), vec2(width, height));
@@ -414,11 +502,45 @@ fn in_projects(path: &str) -> bool {
     p.extension().is_some_and(|e| e == DESIGN_EXT) && p.parent().is_some_and(|d| d == projects_dir())
 }
 
+/// A design's name for its file in Projects, from the name it came with: an imported file's
+/// extension goes ("Cap.step" is "Cap"), a download's "%20" is a space again, and a browser's
+/// "(1)" for a second download goes too. Characters a file name can't hold become dashes.
+fn tidy_name(name: &str) -> String {
+    let mut text = name.trim().to_string();
+    for (code, ch) in [("%20", " "), ("%28", "("), ("%29", ")"), ("%2B", "+"), ("%2b", "+"), ("%26", "&"), ("%2C", ","), ("%2c", ",")] {
+        text = text.replace(code, ch);
+    }
+    // Any number of trailing "(n)" and CAD extensions, in whatever order they pile up.
+    loop {
+        let before = text.len();
+        text = text.trim_end().to_string();
+        let lower = text.to_ascii_lowercase();
+        for ext in [".step", ".stp", ".iges", ".igs", ".stl", ".3mf", ".obj", ".sc"] {
+            if lower.ends_with(ext) && text.len() > ext.len() {
+                text.truncate(text.len() - ext.len());
+                break;
+            }
+        }
+        if text.ends_with(')')
+            && let Some(open) = text.rfind('(')
+            && open > 0
+            && text[open + 1..text.len() - 1].chars().all(|c| c.is_ascii_digit())
+            && text.len() - open > 2
+        {
+            text.truncate(open);
+        }
+        if text.len() == before {
+            break;
+        }
+    }
+    let clean: String = text.chars().map(|c| if matches!(c, '/' | ':' | '\\') { '-' } else { c }).collect();
+    if clean.trim().is_empty() { "Untitled".to_string() } else { clean.trim().to_string() }
+}
+
 /// A free file name in the Projects folder for `name`: "Bracket.sc", else "Bracket 2.sc"…
 fn free_path(name: &str) -> String {
     let dir = projects_dir();
-    let clean: String = name.chars().map(|c| if matches!(c, '/' | ':' | '\\') { '-' } else { c }).collect();
-    let clean = if clean.trim().is_empty() { "Untitled".to_string() } else { clean.trim().to_string() };
+    let clean = tidy_name(name);
     let mut n = 1;
     loop {
         let file = if n == 1 { format!("{clean}.{DESIGN_EXT}") } else { format!("{clean} {n}.{DESIGN_EXT}") };
@@ -694,6 +816,170 @@ mod tests {
         h.step(&json!({"click": {"handle": "smpl3d:exit_isolate"}})).unwrap();
         h.frames(2);
         assert!(h.app.session.visibility.hidden_bodies.is_empty());
+    }
+
+    /// While Move is open, a click off the moved body finishes it: on another body the move is
+    /// applied and that body's face is selected; on nothing, the selection is cleared. A Move
+    /// that moved nothing just closes, leaving no feature.
+    #[test]
+    fn a_click_away_finishes_move() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "A"})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [80, 0, 0], "body_name": "B"})).unwrap();
+        h.settle();
+        h.call("ui.view", json!({"view": "home"}));
+        h.frames(20);
+        let moves = |h: &crate::scenario::Harness| h.app.session.doc.features.iter().filter(|f| matches!(f.kind, smpl3d_engine::doc::FeatureKind::Move { .. })).count();
+        h.app.session.selection = vec![Sel::Body { name: "A".into() }];
+        h.app.start("solid.move");
+        h.frames(4);
+        h.step(&json!({"drag": [{"handle": "move_x"}, {"gizmo": "x", "by": [-15.0, 0.0, 0.0]}], "steps": 8})).unwrap();
+        h.frames(3);
+        assert!(h.app.dialog.is_some(), "the drag leaves Move open");
+        h.step(&json!({"click": {"world": [90, 10, 20]}})).unwrap();
+        h.frames(6);
+        assert!(h.app.dialog.is_none(), "the click on B closed Move: {:?} {:?}", h.app.dialog.as_ref().map(|d| (d.active, d.inputs.iter().map(|i| i.items.clone()).collect::<Vec<_>>(), d.error.clone())), h.app.status);
+        assert_eq!(moves(&h), 1, "and applied it");
+        assert!(matches!(h.app.session.selection.as_slice(), [Sel::Face { body, .. }] if body == "B"), "{:?}", h.app.session.selection);
+        // Move opened and closed again without moving: nothing is added.
+        h.app.session.selection = vec![Sel::Body { name: "B".into() }];
+        h.app.start("solid.move");
+        h.frames(4);
+        h.step(&json!({"click": [5.0, 400.0]})).ok();
+        h.frames(6);
+        if h.app.dialog.is_none() {
+            assert_eq!(moves(&h), 1, "a Move that moved nothing leaves no feature");
+        }
+    }
+
+    /// Pulling a sketch area by its arrow: the distance counts from where the arrow was pressed (a 10 mm
+    /// pull is 10 mm, not 10 mm plus the arrow's length); Escape afterwards leaves the view
+    /// answering the pointer (the press used to leave a rubber band behind that hid everything
+    /// from it until Escape was pressed twice); and a click on nothing finishes the pull. The
+    /// origin planes keep out of the way until a sketch asks for a plane.
+    #[test]
+    fn a_pull_counts_from_its_press_and_leaves_the_view_alive() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [-20, -15], "p1": [20, 15]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
+        h.settle();
+        h.call("ui.view", json!({"view": "home"}));
+        h.frames(20);
+        assert!(crate::viewport::origin_planes(&h.app).is_empty(), "no origin planes over the model");
+        let pull = |h: &mut crate::scenario::Harness| {
+            h.step(&json!({"click": {"world": [8, 6, 0]}})).unwrap();
+            h.frames(3);
+            assert!(matches!(h.app.session.selection.as_slice(), [Sel::Profile { .. }]), "{:?}", h.app.session.selection);
+            let tip = h.at(&json!({"handle": "selection_arrow"})).unwrap();
+            let (a, b) = (h.at(&json!({"world": [0, 0, 0]})).unwrap(), h.at(&json!({"world": [0, 0, 10]})).unwrap());
+            h.step(&json!({"drag": [tip, [tip[0] + b[0] - a[0], tip[1] + b[1] - a[1]]], "steps": 10})).unwrap();
+            h.frames(3);
+            match h.app.dialog.as_ref().map(|d| &d.kind) {
+                Some(crate::dialogs::Kind::Extrude { distance, .. }) => {
+                    let pulled: f64 = distance.trim_end_matches("mm").trim().parse().unwrap_or(f64::NAN);
+                    assert!((pulled - 10.0).abs() <= 1.0, "a 10 mm pull gave {distance}");
+                }
+                _ => panic!("the pull opens Extrude"),
+            }
+        };
+        pull(&mut h);
+        assert!(h.app.viewport.boxsel.is_none(), "no rubber band is left from the press");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(3);
+        assert!(h.app.dialog.is_none());
+        h.step(&json!({"move": {"world": [10, 10, 0]}})).unwrap();
+        h.frames(3);
+        assert!(matches!(h.app.viewport.hover, Some(crate::viewport::Hit::Profile { .. })), "the view answers the pointer: {:?}", h.app.viewport.hover);
+        // A sketch asking for its plane brings the planes back.
+        h.app.start("sketch.create");
+        h.frames(3);
+        assert_eq!(crate::viewport::origin_planes(&h.app).len(), 3);
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(3);
+        // Pulled again, then a click on nothing: the extrude is made.
+        let features = h.app.session.doc.features.len();
+        pull(&mut h);
+        let top = h.at(&json!({"world": [0, 0, 10]})).unwrap();
+        h.step(&json!({"click": [top[0], top[1] - 200.0]})).unwrap();
+        h.frames(12);
+        h.settle();
+        assert!(h.app.dialog.is_none(), "the click on nothing closed Extrude");
+        assert_eq!(h.app.session.doc.features.len(), features + 1, "and made it");
+    }
+
+    /// A hole picked by its wall can be resized and moved: the grow-or-shrink arrow shows for
+    /// every face of the wall together, and moving closes the old hole and cuts it again.
+    #[test]
+    fn a_selected_hole_can_be_resized_and_moved() {
+        use smpl3d_engine::geom::Vec3;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"})).unwrap();
+        h.app.run("solid.cylinder", json!({"radius": 3, "height": 20, "base": [10, 10, -5], "operation": "cut", "targets": ["Plate"]})).unwrap();
+        h.settle();
+        let volume = |h: &crate::scenario::Harness| h.app.session.world_state().body("Plate").unwrap().body.volume_at(0.01).unwrap();
+        let before = volume(&h);
+        // Every face of the hole's wall, as picked.
+        let wall = |h: &crate::scenario::Harness| -> Vec<Sel> {
+            let st = h.app.session.world_state();
+            let b = st.body("Plate").unwrap();
+            let mesh = b.mesh();
+            (0..b.body.face_count())
+                .filter_map(|i| {
+                    let c = smpl3d_engine::kernel::cylinder_face(&b.body, &mesh, i).filter(|c| c.internal)?;
+                    let t = mesh.triangles.iter().zip(&mesh.tri_face).find(|(_, f)| **f as usize == i)?.0;
+                    let p = mesh.tri(t)?[0];
+                    let _ = c;
+                    Some(Sel::Face { body: "Plate".into(), index: i, point: p })
+                })
+                .collect()
+        };
+        h.app.session.selection = wall(&h);
+        assert!(!h.app.session.selection.is_empty(), "the hole has a wall");
+        assert!(matches!(super::selection_arrow(&h.app), Some((super::ArrowKind::Offset, ..))), "the resize arrow shows for the whole wall");
+        let hole = super::selected_hole(&h.app).expect("the selection is a hole");
+        assert!((hole.radius - 3.0).abs() < 1e-6 && (hole.end - hole.start - 10.0).abs() < 1e-6, "{hole:?}");
+        super::move_hole(&mut h.app, &hole, Vec3::new(12.0, 5.0, 0.0)).unwrap();
+        h.settle();
+        assert!((volume(&h) - before).abs() < before * 1e-3, "the same hole elsewhere: {} then {}", before, volume(&h));
+        // It stays picked where it now is, ready to be moved or resized again.
+        let kept = super::selected_hole(&h.app).expect("the moved hole is still selected");
+        assert!((kept.origin - hole.origin - Vec3::new(12.0, 5.0, 0.0)).len() < 1e-6 && (kept.radius - 3.0).abs() < 1e-6, "{kept:?}");
+        h.app.session.selection = wall(&h);
+        let moved = super::selected_hole(&h.app).expect("there is a hole again");
+        let across = |p: Vec3| Vec3::new(p.x, p.y, 0.0);
+        assert!(across(moved.origin).dist(Vec3::new(22.0, 15.0, 0.0)) < 1e-6, "{moved:?}");
+        // A plane face is no hole, and offers no hole arrows.
+        h.app.session.selection = vec![Sel::Face { body: "Plate".into(), index: 0, point: Vec3::ZERO }];
+        let flat: Vec<Sel> = {
+            let st = h.app.session.world_state();
+            let b = st.body("Plate").unwrap();
+            (0..b.body.face_count()).filter(|i| crate::dialogs::planar_face(&h.app.session, "Plate", *i).is_some()).take(1).map(|i| Sel::Face { body: "Plate".into(), index: i, point: Vec3::ZERO }).collect()
+        };
+        h.app.session.selection = flat;
+        assert!(super::selected_hole(&h.app).is_none());
+    }
+
+    /// An imported file's name becomes a clean project name.
+    #[test]
+    fn imported_names_are_tidied() {
+        for (from, to) in [
+            ("W124%20AC%20knob%20Final.step (1)", "W124 AC knob Final"),
+            ("newest_IRP_Reverse_Button_Cap.step", "newest_IRP_Reverse_Button_Cap"),
+            ("Dial_27mm_0p7mm (1)", "Dial_27mm_0p7mm"),
+            ("Bracket", "Bracket"),
+            ("plate (2).STP", "plate"),
+            ("a/b:c", "a-b-c"),
+            ("  ", "Untitled"),
+            ("(1)", "(1)"),
+            (".step", ".step"),
+        ] {
+            assert_eq!(super::tidy_name(from), to, "{from}");
+        }
     }
 
     /// Home's Delete moves a design to the Trash and takes it off the page; the open design and
@@ -1206,7 +1492,20 @@ fn selection_arrow(app: &SolveApp) -> Option<(ArrowKind, Vec3, Vec3)> {
             let dir = crate::canvas::blend_grow_dir(&mesh, *index, *point)?;
             Some((ArrowKind::Edge, *point, dir))
         }
-        [Sel::Face { body, index, point }] if crate::dialogs::planar_face(&app.session, body, *index).is_none() => {
+        // One curved face, or several of one body (a hole's wall is often two half faces): the
+        // arrow stands on the first one picked.
+        // A hole: its resize arrow stands on the rim across from the two move arrows, pointing
+        // away from the hole (pull out to open it, push in to close it).
+        [Sel::Face { .. }, ..] if selected_hole(app).is_some() => {
+            let hole = selected_hole(app)?;
+            let (centre, [u, v]) = hole.handles(app.cam.eye());
+            let out = (u * -1.0 - v).normalized()?;
+            Some((ArrowKind::Offset, centre + out * hole.radius, out))
+        }
+        [Sel::Face { body, index, point }, rest @ ..]
+            if crate::dialogs::planar_face(&app.session, body, *index).is_none()
+                && rest.iter().all(|other| matches!(other, Sel::Face { body: b, index: i, .. } if b == body && crate::dialogs::planar_face(&app.session, b, *i).is_none())) =>
+        {
             // The surface's normal where it was picked: the nearest vertex of that face. Asked
             // for every frame, so kept while the same pick shows on the same model.
             let known = ARROW_NORMAL.with(|c| {
@@ -1235,7 +1534,7 @@ fn selection_arrow(app: &SolveApp) -> Option<(ArrowKind, Vec3, Vec3)> {
     }
 }
 
-const SEL_ARROW_PX: f32 = 56.0;
+const SEL_ARROW_PX: f32 = 58.0;
 
 /// The arrow's ends on screen: from `back` (the far end the other way, for a two-way arrow) to the tip.
 fn arrow_ends(proj: &crate::viewport::Proj, base: Vec3, dir: Vec3, two_way: bool) -> Option<(egui::Pos2, egui::Pos2)> {
@@ -1253,15 +1552,326 @@ fn near_segment(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> bool {
 
 thread_local! {
     /// An edge arrow being dragged: where it stands and the way "in" points.
-    static EDGE_DRAG: RefCell<Option<(Vec3, Vec3)>> = const { RefCell::new(None) };
+    static EDGE_DRAG: RefCell<Option<(Vec3, Vec3, f64)>> = const { RefCell::new(None) };
+    /// Where a selection arrow was pressed, until the tool's own arrow has taken the drag over.
+    static ARROW_PRESS: std::cell::Cell<Option<egui::Pos2>> = const { std::cell::Cell::new(None) };
+}
+
+/// Where the selection arrow that started this tool was pressed (once): the tool's arrow counts
+/// its drag from there, so pulling 10 mm gives 10 mm wherever on the arrow the press landed.
+pub fn take_arrow_press() -> Option<egui::Pos2> {
+    ARROW_PRESS.with(|c| c.take())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Move a hole (as Shapr3D): with a hole's wall selected, two arrows stand at its centre; dragging
+// one slides the hole across the face. Letting go closes the old hole and cuts it again there.
+
+/// A round hole picked by its wall: the body, the faces picked (index and a point on each), its
+/// axis (a point on it and its direction), radius, and its two ends along the axis.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hole {
+    pub body: String,
+    pub faces: Vec<(usize, Vec3)>,
+    pub origin: Vec3,
+    pub axis: Vec3,
+    pub radius: f64,
+    pub start: f64,
+    pub end: f64,
+}
+
+impl Hole {
+    /// The centre of the hole's mouth nearer the eye, and two directions across it to drag along.
+    fn handles(&self, eye: Vec3) -> (Vec3, [Vec3; 2]) {
+        let (a, b) = (self.origin + self.axis * self.start, self.origin + self.axis * self.end);
+        let centre = if (eye - a).len() < (eye - b).len() { a } else { b };
+        // Across the hole: world X where it can be, else world Y, and the direction square to it.
+        let flat = |d: Vec3| (d - self.axis * d.dot(self.axis)).normalized();
+        let u = flat(Vec3::X).filter(|_| self.axis.dot(Vec3::X).abs() < 0.9).or_else(|| flat(Vec3::Y)).unwrap_or(Vec3::Z);
+        let v = self.axis.cross(u).normalized().unwrap_or(Vec3::Y);
+        (centre, [u, v])
+    }
+}
+
+thread_local! {
+    /// The hole the selection is, kept while the same selection shows on the same model.
+    #[allow(clippy::type_complexity)]
+    static HOLE: RefCell<Option<(std::sync::Arc<smpl3d_engine::doc::ModelState>, Vec<smpl3d_engine::Sel>, Option<Hole>)>> = const { RefCell::new(None) };
+    /// A hole being dragged: the hole, where its arrows stand, the way dragged, where along that
+    /// way the press was, and how far it has been moved.
+    static HOLE_DRAG: RefCell<Option<(Hole, Vec3, Vec3, f64, f64)>> = const { RefCell::new(None) };
+}
+
+/// The hole the selection is: faces of one body, all of one internal cylinder.
+pub fn selected_hole(app: &SolveApp) -> Option<Hole> {
+    use smpl3d_engine::Sel;
+    if !app.preferences.shapr_tools || app.session.active_sketch.is_some() || app.session.selection.is_empty() {
+        return None;
+    }
+    let st = app.session.world_state();
+    let known = HOLE.with(|h| h.borrow().as_ref().filter(|k| std::sync::Arc::ptr_eq(&k.0, &st) && k.1 == app.session.selection).map(|k| k.2.clone()));
+    if let Some(known) = known {
+        return known;
+    }
+    let found = (|| {
+        let mut hole: Option<Hole> = None;
+        for sel in &app.session.selection {
+            let Sel::Face { body, index, point } = sel else { return None };
+            let b = st.body(body)?;
+            let c = smpl3d_engine::kernel::cylinder_face(&b.body, &b.mesh(), *index).filter(|c| c.internal)?;
+            let axis = c.axis * 1.0;
+            match hole.as_mut() {
+                None => {
+                    hole = Some(Hole { body: body.clone(), faces: vec![(*index, *point)], origin: c.axis_point, axis, radius: c.radius, start: c.start, end: c.end });
+                }
+                Some(h) => {
+                    // The same cylinder: one body, one radius, one axis line (either way round).
+                    let tol = (h.radius * 1e-4).max(1e-6);
+                    let off = c.axis_point - h.origin;
+                    let same_line = (off - h.axis * off.dot(h.axis)).len() <= tol && axis.dot(h.axis).abs() > 1.0 - 1e-9;
+                    if h.body != *body || (c.radius - h.radius).abs() > tol || !same_line {
+                        return None;
+                    }
+                    // This face's ends, measured along the first face's axis from its point.
+                    let shift = off.dot(h.axis);
+                    let (a, z) = if axis.dot(h.axis) > 0.0 { (c.start, c.end) } else { (-c.end, -c.start) };
+                    h.start = h.start.min(a + shift);
+                    h.end = h.end.max(z + shift);
+                    h.faces.push((*index, *point));
+                }
+            }
+        }
+        hole
+    })();
+    HOLE.with(|h| *h.borrow_mut() = Some((st, app.session.selection.clone(), found.clone())));
+    found
+}
+
+/// Is `p` inside the solid `mesh` bounds? A ray from it crosses the surface an odd number of times.
+fn mesh_contains(mesh: &smpl3d_engine::geom::Mesh, p: Vec3) -> bool {
+    // A skew direction, so the ray does not run along a face or through an edge of ordinary parts.
+    let Some(d) = Vec3::new(0.5773, 0.2113, 0.7887).normalized() else { return false };
+    let mut crossings = 0usize;
+    for t in &mesh.triangles {
+        let Some([a, b, c]) = mesh.tri(t) else { continue };
+        let (e1, e2) = (b - a, c - a);
+        let h = d.cross(e2);
+        let det = e1.dot(h);
+        if det.abs() < 1e-14 {
+            continue;
+        }
+        let s = p - a;
+        let u = s.dot(h) / det;
+        if !(0.0..=1.0).contains(&u) {
+            continue;
+        }
+        let q = s.cross(e1);
+        let v = d.dot(q) / det;
+        if v < 0.0 || u + v > 1.0 {
+            continue;
+        }
+        if e2.dot(q) / det > 1e-9 {
+            crossings += 1;
+        }
+    }
+    crossings % 2 == 1
+}
+
+/// Move `hole` by `offset` (across its axis): its faces are deleted so the faces around close
+/// over it, then the same hole is cut at the new place. A blind hole takes its flat floor with
+/// it. When either step can't be done the design is left as it was.
+pub fn move_hole(app: &mut SolveApp, hole: &Hole, offset: Vec3) -> Result<(), String> {
+    let st = app.session.world_state();
+    let b = st.body(&hole.body).ok_or("the hole's body is gone")?;
+    let mesh = b.mesh();
+    let length = hole.end - hole.start;
+    if !(length > 1e-9) || !(hole.radius > 1e-9) {
+        return Err("this hole has no depth to move".into());
+    }
+    let probe = (length * 0.02).clamp(1e-3, 0.5);
+    // An end with material past it on the axis is the hole's floor: a blind hole.
+    let blind = [hole.start - probe, hole.end + probe].map(|at| mesh_contains(&mesh, hole.origin + hole.axis * at));
+    let mut picks: Vec<Vec3> = hole.faces.iter().map(|(_, p)| *p).collect();
+    for (end, _) in [hole.start, hole.end].into_iter().zip(blind).filter(|(_, blind)| *blind) {
+        // The floor: a face whose triangles all lie flat across the axis at that end, inside the wall.
+        let mut floors: HashMap<u32, (bool, Vec3)> = HashMap::new();
+        for (t, face) in mesh.triangles.iter().zip(&mesh.tri_face) {
+            let Some(tri) = mesh.tri(t) else { continue };
+            let flat = tri.iter().all(|p| {
+                let v = *p - hole.origin;
+                let along = v.dot(hole.axis);
+                (along - end).abs() <= probe && (v - hole.axis * along).len() <= hole.radius * 1.001 + 1e-6
+            });
+            let middle = (tri[0] + tri[1] + tri[2]) * (1.0 / 3.0);
+            let entry = floors.entry(*face).or_insert((true, middle));
+            entry.0 &= flat;
+        }
+        let walls: Vec<u32> = hole.faces.iter().filter_map(|(i, _)| u32::try_from(*i).ok()).collect();
+        let found: Vec<Vec3> = floors.into_iter().filter(|(face, (flat, _))| *flat && !walls.contains(face)).map(|(_, (_, p))| p).collect();
+        if found.is_empty() {
+            return Err("this hole's floor is not flat (a drill point or a countersink): it can't be moved yet".into());
+        }
+        picks.extend(found);
+    }
+    // Open ends are cut a little past the face, so the new hole comes through cleanly.
+    let over = (hole.radius * 0.2).clamp(0.02, 1.0);
+    let (from, to) = (hole.start - if blind[0] { 0.0 } else { over }, hole.end + if blind[1] { 0.0 } else { over });
+    let base = hole.origin + hole.axis * from + offset;
+    let faces: Vec<[f64; 3]> = picks.iter().map(|p| [p.x, p.y, p.z]).collect();
+    app.run("face.delete", serde_json::json!({ "faces": faces, "body": hole.body })).map_err(|e| format!("the hole could not be closed: {e}"))?;
+    let cut = app.run(
+        "solid.cylinder",
+        serde_json::json!({
+            "radius": hole.radius,
+            "height": to - from,
+            "base": [base.x, base.y, base.z],
+            "axis": [hole.axis.x, hole.axis.y, hole.axis.z],
+            "operation": "cut",
+            "targets": [hole.body],
+        }),
+    );
+    if let Err(e) = cut {
+        // Put the hole back where it was.
+        let _ = app.run("edit.undo", serde_json::json!({}));
+        return Err(format!("the hole could not be cut at the new place: {e}"));
+    }
+    // The hole stays picked where it now is, so it can be nudged again or resized straight away.
+    let moved = hole.origin + offset;
+    let st = app.session.world_state();
+    let mut items = Vec::new();
+    if let Some(b) = st.body(&hole.body) {
+        let mesh = b.mesh();
+        let tol = (hole.radius * 1e-4).max(1e-6);
+        let mut seen = std::collections::BTreeSet::new();
+        for (t, face) in mesh.triangles.iter().zip(&mesh.tri_face) {
+            if !seen.insert(*face) {
+                continue;
+            }
+            let wall = smpl3d_engine::kernel::cylinder_face(&b.body, &mesh, *face as usize).filter(|c| {
+                let off = c.axis_point - moved;
+                c.internal && (c.radius - hole.radius).abs() <= tol && c.axis.dot(hole.axis).abs() > 1.0 - 1e-9 && (off - hole.axis * off.dot(hole.axis)).len() <= tol
+            });
+            if let (Some(_), Some(p)) = (wall, t.first().and_then(|v| mesh.positions.get(*v as usize))) {
+                items.push(serde_json::json!({ "type": "face", "body": hole.body, "index": *face, "point": [p.x, p.y, p.z] }));
+            }
+        }
+    }
+    let _ = app.run("select.set", serde_json::json!({ "items": items, "add": false }));
+    Ok(())
+}
+
+/// How long a hole's move arrows are on screen, and how far off its rim they start.
+const HOLE_ARROW_PX: f32 = 30.0;
+const HOLE_ARROW_GAP: f32 = 7.0;
+
+/// A hole's two move arrows on screen: the way each moves the hole, and its tail and tip. Each
+/// starts just outside the rim and points away from the hole, so the hole itself stays clear.
+fn hole_arrows(proj: &crate::viewport::Proj, hole: &Hole, eye: Vec3) -> Vec<(Vec3, egui::Pos2, egui::Pos2)> {
+    let (centre, dirs) = hole.handles(eye);
+    dirs.into_iter()
+        .filter_map(|dir| {
+            let rim = proj.to_screen(centre + dir * hole.radius)?;
+            let way = proj.to_screen(centre + dir * (hole.radius * 2.0)).map(|p| p - rim).filter(|d| d.length() > 1e-3)?.normalized();
+            let tail = rim + way * HOLE_ARROW_GAP;
+            Some((dir, tail, tail + way * HOLE_ARROW_PX))
+        })
+        .collect()
+}
+
+/// The colour of an arrow along `dir`: the axis's own when it runs along one, else the accent.
+fn axis_colour(dir: Vec3) -> Color32 {
+    let t = Tokens::get();
+    [(Vec3::X, t.axis_x), (Vec3::Y, t.axis_y), (Vec3::Z, t.axis_z)].into_iter().find(|(axis, _)| dir.dot(*axis).abs() > 0.99).map_or(t.accent, |(_, c)| c)
+}
+
+/// A press on one of the selected hole's arrows starts dragging the hole. Returns whether it did.
+fn press_hole_arrow(app: &SolveApp, ctx: &egui::Context, proj: &crate::viewport::Proj, at: egui::Pos2) -> bool {
+    if app.tool.is_some() || app.dialog.is_some() {
+        return false;
+    }
+    let Some(hole) = selected_hole(app) else { return false };
+    let (centre, _) = hole.handles(app.cam.eye());
+    for (dir, a, b) in hole_arrows(proj, &hole, app.cam.eye()) {
+        if near_segment(at, a, b)
+            && let Some(start) = crate::canvas::along(proj, at, centre, dir)
+        {
+            HOLE_DRAG.with(|h| *h.borrow_mut() = Some((hole, centre, dir, start, 0.0)));
+            ctx.set_dragged_id(egui::Id::new("smpl3d_hole_drag"));
+            return true;
+        }
+    }
+    false
+}
+
+/// Every frame of a hole drag: follow the pointer along the arrow, snapped to the view's step;
+/// letting go moves the hole there.
+fn hole_drag(app: &mut SolveApp, ctx: &egui::Context, proj: &crate::viewport::Proj) {
+    let Some((hole, centre, dir, start, moved)) = HOLE_DRAG.with(|h| h.borrow().clone()) else { return };
+    if !ctx.input(|i| i.pointer.primary_down()) {
+        HOLE_DRAG.with(|h| *h.borrow_mut() = None);
+        if ctx.dragged_id() == Some(egui::Id::new("smpl3d_hole_drag")) {
+            ctx.stop_dragging();
+        }
+        if moved.abs() > 1e-9 {
+            match move_hole(app, &hole, dir * moved) {
+                Ok(()) => app.set_status(format!("Hole moved {}", crate::canvas::format_len(&app.session.doc, moved.abs())), false),
+                Err(why) => app.set_status(why, true),
+            }
+        }
+        return;
+    }
+    let Some(p) = ctx.input(|i| i.pointer.interact_pos()) else { return };
+    let Some(v) = crate::canvas::along(proj, p, centre, dir) else { return };
+    let step = crate::canvas::snap_step(app.cam.half_height());
+    let moved = ((v - start) / step).round() * step;
+    HOLE_DRAG.with(|h| {
+        if let Some(drag) = h.borrow_mut().as_mut() {
+            drag.4 = moved;
+        }
+    });
+}
+
+/// The selected hole's two arrows, and while one is dragged the hole's outline where it will
+/// land with the distance beside it.
+fn show_hole_arrows(app: &SolveApp, proj: &crate::viewport::Proj, painter: &egui::Painter) {
+    let t = Tokens::get();
+    if let Some((hole, centre, dir, _, moved)) = HOLE_DRAG.with(|h| h.borrow().clone()) {
+        let (_, [u, v]) = hole.handles(app.cam.eye());
+        let at = centre + dir * moved;
+        let ring: Vec<egui::Pos2> = (0..=48)
+            .filter_map(|i| {
+                let a = std::f64::consts::TAU * f64::from(i) / 48.0;
+                proj.to_screen(at + (u * a.cos() + v * a.sin()) * hole.radius)
+            })
+            .collect();
+        painter.add(egui::Shape::line(ring, Stroke::new(2.0, t.accent)));
+        if let (Some(a), Some(b)) = (proj.to_screen(centre), proj.to_screen(at)) {
+            painter.line_segment([a, b], Stroke::new(1.5, t.accent));
+            let label = crate::canvas::format_len(&app.session.doc, moved.abs());
+            painter.text(b + vec2(12.0, -12.0), Align2::LEFT_BOTTOM, label, egui::FontId::proportional(t.font_button), t.text);
+        }
+        return;
+    }
+    if app.tool.is_some() || app.dialog.is_some() {
+        return;
+    }
+    let Some(hole) = selected_hole(app) else { return };
+    for ((dir, a, b), name) in hole_arrows(proj, &hole, app.cam.eye()).into_iter().zip(["hole_move_u", "hole_move_v"]) {
+        crate::scenario::publish_handle(name, a + (b - a) * 0.6);
+        paint_arrow_in(painter, a, b, None, false, axis_colour(dir));
+    }
 }
 
 /// A drag that starts on the selection's arrow starts its tool. Extrude and Offset hand the drag
 /// to the tool's own arrow; an edge's two-way arrow keeps it, to choose Fillet (in) or Chamfer
 /// (out) by the way it is pulled. Returns whether it did.
 pub fn press_selection_arrow(app: &mut SolveApp, ctx: &egui::Context, proj: &crate::viewport::Proj, at: egui::Pos2) -> bool {
+    if press_hole_arrow(app, ctx, proj, at) {
+        return true;
+    }
     let Some((kind, base, dir)) = selection_arrow(app) else { return false };
-    let Some((a, b)) = arrow_ends(proj, base, dir, kind == ArrowKind::Edge) else { return false };
+    let two_way = kind == ArrowKind::Edge || (kind == ArrowKind::Offset && selected_hole(app).is_some());
+    let Some((a, b)) = arrow_ends(proj, base, dir, two_way) else { return false };
     if !near_segment(at, a, b) {
         return false;
     }
@@ -1269,13 +1879,15 @@ pub fn press_selection_arrow(app: &mut SolveApp, ctx: &egui::Context, proj: &cra
         ArrowKind::Edge => {
             app.start("solid.fillet");
             if app.dialog.is_some() {
-                EDGE_DRAG.with(|e| *e.borrow_mut() = Some((base, dir)));
+                let from = crate::canvas::along(proj, at, base, dir).unwrap_or(0.0);
+                EDGE_DRAG.with(|e| *e.borrow_mut() = Some((base, dir, from)));
                 ctx.set_dragged_id(egui::Id::new("smpl3d_edge_drag"));
             }
         }
         ArrowKind::Extrude | ArrowKind::Offset => {
             app.start(if kind == ArrowKind::Extrude { "solid.extrude" } else { "solid.offset_face" });
             if app.dialog.is_some() {
+                ARROW_PRESS.with(|c| c.set(Some(at)));
                 ctx.set_dragged_id(egui::Id::new("sc_manipulator"));
             }
         }
@@ -1297,7 +1909,8 @@ pub fn edge_drag(app: &mut SolveApp, ctx: &egui::Context, proj: &crate::viewport
     {
         press_selection_arrow(app, ctx, proj, p);
     }
-    let Some((base, dir)) = EDGE_DRAG.with(|e| *e.borrow()) else { return };
+    hole_drag(app, ctx, proj);
+    let Some((base, dir, from)) = EDGE_DRAG.with(|e| *e.borrow()) else { return };
     let down = ctx.input(|i| i.pointer.primary_down());
     if !down || app.dialog.is_none() {
         EDGE_DRAG.with(|e| *e.borrow_mut() = None);
@@ -1307,7 +1920,7 @@ pub fn edge_drag(app: &mut SolveApp, ctx: &egui::Context, proj: &crate::viewport
         return;
     }
     let Some(p) = ctx.input(|i| i.pointer.interact_pos()) else { return };
-    let Some(v) = crate::canvas::along(proj, p, base, dir) else { return };
+    let Some(v) = crate::canvas::along(proj, p, base, dir).map(|v| v - from) else { return };
     let step = crate::canvas::snap_step(app.cam.half_height());
     let size = ((v.abs() / step).round() * step).max(step);
     let text = crate::canvas::format_len(&app.session.doc, size);
@@ -1322,10 +1935,21 @@ pub fn edge_drag(app: &mut SolveApp, ctx: &egui::Context, proj: &crate::viewport
 
 /// The selection's arrow, drawn in the accent colour (an edge's with a head at each end).
 pub fn show_selection_arrow(app: &SolveApp, proj: &crate::viewport::Proj, painter: &egui::Painter) {
+    show_hole_arrows(app, proj, painter);
     let Some((kind, base, dir)) = selection_arrow(app) else { return };
-    let two_way = kind == ArrowKind::Edge;
+    // A hole's resize arrow points both ways (open or close) in a neutral colour, apart from
+    // the red and green arrows that move it.
+    let hole = kind == ArrowKind::Offset && selected_hole(app).is_some();
+    let two_way = kind == ArrowKind::Edge || hole;
     let Some((a, b)) = arrow_ends(proj, base, dir, two_way) else { return };
     let Some(mid) = proj.to_screen(base) else { return };
+    if hole {
+        let (a, b) = (mid + (a - mid) * 0.55, mid + (b - mid) * 0.55);
+        crate::scenario::publish_handle("selection_arrow", mid + (b - mid) * 0.6);
+        crate::scenario::publish_handle("selection_arrow_base", mid);
+        paint_arrow_in(painter, a, b, None, true, Tokens::get().text);
+        return;
+    }
     crate::scenario::publish_handle("selection_arrow", mid + (b - mid) * 0.6);
     crate::scenario::publish_handle("selection_arrow_base", mid);
     if two_way {
@@ -1337,28 +1961,49 @@ pub fn show_selection_arrow(app: &SolveApp, proj: &crate::viewport::Proj, painte
 /// An arrow that shows on any colour (a blue selected face too): blue with a white edge and a
 /// soft dark shadow, with a head at the tip (and at the back when `two_way`) and a dot at `base`.
 pub fn paint_arrow(painter: &egui::Painter, a: egui::Pos2, b: egui::Pos2, base: egui::Pos2, two_way: bool) {
-    let t = Tokens::get();
-    let shadow = Color32::from_black_alpha(110);
-    let edge = Color32::WHITE;
-    let fill = t.accent;
-    let d = (b - a).normalized();
-    let head = |tip: egui::Pos2, d: egui::Vec2| {
-        let side = vec2(-d.y, d.x);
-        vec![tip + d * 11.0, tip - d * 4.0 + side * 8.0, tip - d * 4.0 - side * 8.0]
+    paint_arrow_in(painter, a, b, Some(base), two_way, Tokens::get().manipulator);
+}
+
+/// [`paint_arrow`] in `color`, with its dot at `base` when there is one: a slim shaft and a small
+/// head, each over a thin dark halo so they read on a light body and on the dark view alike.
+fn paint_arrow_in(painter: &egui::Painter, a: egui::Pos2, b: egui::Pos2, base: Option<egui::Pos2>, two_way: bool, color: Color32) {
+    draw_arrow(painter, a, b, two_way, color);
+    if let Some(base) = base {
+        painter.circle_filled(base, 5.0, Color32::from_black_alpha(110));
+        painter.circle_filled(base, 3.5, color);
+    }
+}
+
+/// The one arrow every handle is drawn with: a shaft and a solid head in `color` over a dark
+/// outline, so it reads on a selected (blue) face, a grey body and the dark view alike. A short
+/// arrow keeps its head and loses shaft.
+pub fn draw_arrow(painter: &egui::Painter, a: egui::Pos2, b: egui::Pos2, two_way: bool, color: Color32) {
+    let length = (b - a).length();
+    if length < 1.0 {
+        return;
+    }
+    let d = (b - a) / length;
+    let side = vec2(-d.y, d.x);
+    let outline = Color32::from_black_alpha(110);
+    let long = 13.0f32.min(length * if two_way { 0.4 } else { 0.7 });
+    let wide = long * 0.42;
+    let head = |tip: egui::Pos2, d: egui::Vec2, grow: f32| {
+        vec![tip + d * grow * 1.6, tip - d * (long + grow) + side * (wide + grow), tip - d * (long + grow) - side * (wide + grow)]
     };
-    let mut heads = vec![head(b, d)];
+    let mut tips = vec![(b, d)];
     if two_way {
-        heads.push(head(a, -d));
+        tips.push((a, -d));
     }
-    painter.line_segment([a, b], Stroke::new(8.0, shadow));
-    painter.line_segment([a, b], Stroke::new(6.0, edge));
-    painter.line_segment([a, b], Stroke::new(3.0, fill));
-    for h in heads {
-        painter.add(egui::Shape::convex_polygon(h.iter().map(|p| *p + vec2(0.0, 1.0)).collect(), shadow, Stroke::NONE));
-        painter.add(egui::Shape::convex_polygon(h, fill, Stroke::new(1.5, edge)));
+    // The shaft stops inside each head, so no line shows past a tip.
+    let (from, to) = (if two_way { a + d * (long - 1.0) } else { a }, b - d * (long - 1.0));
+    painter.line_segment([from, to], Stroke::new(5.0, outline));
+    for (tip, d) in &tips {
+        painter.add(egui::Shape::convex_polygon(head(*tip, *d, 1.5), outline, Stroke::NONE));
     }
-    painter.circle_filled(base, 6.0, edge);
-    painter.circle_filled(base, 4.0, fill);
+    painter.line_segment([from, to], Stroke::new(2.5, color));
+    for (tip, d) in tips {
+        painter.add(egui::Shape::convex_polygon(head(tip, d, 0.0), color, Stroke::NONE));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1477,8 +2122,9 @@ pub fn bottom_left(app: &mut SolveApp, ui: &mut egui::Ui, area: Rect) {
         Some(b) if b.bottom() > bottom - 42.0 && b.left() < area.left() + 16.0 + 440.0 && b.right() < area.center().x => b.right() + 12.0,
         _ => area.left() + 16.0,
     };
-    // A row higher when the window is too narrow for them beside the view bar at the bottom centre.
-    let bottom = if left + 440.0 > area.center().x - VIEW_BAR_HALF { bottom - 46.0 } else { bottom };
+    // Two rows higher when the window is too narrow for them beside the view bar at the bottom
+    // centre: above the view bar, and above the selection's measurements over it.
+    let bottom = if left + 440.0 > area.center().x - VIEW_BAR_HALF { bottom - 92.0 } else { bottom };
     let running = |app: &SolveApp, id: &str| app.dialog.as_ref().is_some_and(|d| d.command() == Some(id)) || app.tool.as_ref().is_some_and(|x| x.cmd == id);
     let mut action: Option<&'static str> = None;
     let buttons = Rect::from_min_size(pos2(left, bottom - 34.0), vec2(440.0, 34.0));

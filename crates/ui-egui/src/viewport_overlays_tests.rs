@@ -1533,6 +1533,8 @@ fn a_dashed_line_far_off_screen_is_cut_to_the_view() {
 #[test]
 fn a_huge_extrude_distance_draws_its_handles_at_once() {
     let mut h = Harness::new();
+    // The taper handle belongs to the ribbon layout; Smpl3D's own tools show one arrow per pull.
+    h.app.preferences.shapr_tools = false;
     h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
     h.settle();
     h.step(&json!({"start": "solid.extrude"})).unwrap();
@@ -1550,6 +1552,8 @@ fn a_huge_extrude_distance_draws_its_handles_at_once() {
 #[test]
 fn an_open_extrude_keeps_its_taper_limits_while_the_profiles_stay() {
     let mut h = Harness::new();
+    // The taper handle belongs to the ribbon layout; Smpl3D's own tools show one arrow per pull.
+    h.app.preferences.shapr_tools = false;
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     h.app.run("sketch.rectangle.two_point", json!({"p0":[-20,-20],"p1":[20,20]})).unwrap();
     h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":6})).unwrap();

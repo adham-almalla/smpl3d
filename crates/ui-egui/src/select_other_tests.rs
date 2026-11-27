@@ -251,6 +251,8 @@ fn overlapping_bodies_list_both_and_the_hidden_one_can_be_picked() {
 #[test]
 fn origin_planes_are_listed_by_the_names_the_preferences_give_them() {
     let mut h = Harness::new();
+    // Smpl3D keeps the origin planes out of the view until one is picked: this design's are on.
+    h.app.set_origin_shown(true);
     h.call("ui.view", json!({"view":"top"}));
     h.settle();
     h.step(&json!({"hold": {"plane": "XY"}})).unwrap();

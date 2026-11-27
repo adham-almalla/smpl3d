@@ -133,7 +133,7 @@ pub fn handle_point(name: &str, by: Vec3, turn: f64) -> Option<Vec3> {
 }
 
 /// Ring radius as a share of the arrow length.
-const RING: f64 = 0.62;
+const RING: f64 = 0.8;
 
 /// In-plane directions of the ring about an axis (right-handed: e1 × e2 = axis).
 fn ring_basis(i: usize) -> (Vec3, Vec3) {
@@ -197,9 +197,8 @@ fn along(proj: &Proj, pos: Pos2, o: Vec3, d: Vec3) -> Option<f64> {
 struct Shapes {
     arrows: Vec<(usize, Pos2, Pos2)>,
     planes: Vec<(usize, Ring<Pos2>)>,
-    /// Each rotate arrow, as the arc it is drawn along, and a longer faint arc behind it.
+    /// Each turn handle, as the arc it is drawn along.
     rings: Vec<(usize, Vec<Pos2>)>,
-    guides: Vec<Vec<Pos2>>,
     ball: Pos2,
     layout: Layout,
 }
@@ -208,7 +207,7 @@ fn shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
     let c = t.center;
     let ball = proj.to_screen(c)?;
     let mut layout = Layout { center: c, axis: [0.75 * l; 3], plane: [None; 3], ring: [None; 3] };
-    let mut s = Shapes { arrows: Vec::new(), planes: Vec::new(), rings: Vec::new(), guides: Vec::new(), ball, layout };
+    let mut s = Shapes { arrows: Vec::new(), planes: Vec::new(), rings: Vec::new(), ball, layout };
     // Each axis on screen: its direction, and px per mm along it. One seen end-on is left out.
     // An axis pointing away from the viewer shows its other end, as Shapr3D's does, so the
     // three arrows spread round the centre; a drag along it works the same either way.
@@ -236,7 +235,7 @@ fn shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
             break;
         }
         let d = *d * sign[i];
-        let (Some(a), Some(b)) = (proj.to_screen(c + d * (0.32 * lf)), proj.to_screen(c + d * lf)) else { continue };
+        let (Some(a), Some(b)) = (proj.to_screen(c + d * (0.42 * lf)), proj.to_screen(c + d * lf)) else { continue };
         // Seen end-on: too short to grab or read.
         if a.distance(b) < 10.0 {
             continue;
@@ -249,7 +248,7 @@ fn shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
         let (s1, s2) = (sign[(i + 1) % 3], sign[(i + 2) % 3]);
         let (f1, f2) = (e1 * s1, e2 * s2);
         if t.translate {
-            let q: Ring<Pos2> = [(0.28, 0.28), (0.42, 0.28), (0.42, 0.42), (0.28, 0.42)]
+            let q: Ring<Pos2> = [(0.14, 0.14), (0.34, 0.14), (0.34, 0.34), (0.14, 0.34)]
                 .iter()
                 .filter_map(|(a, b)| proj.to_screen(c + f1 * (a * lf) + f2 * (b * lf)))
                 .collect();
@@ -260,7 +259,7 @@ fn shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
             };
             if area {
                 s.planes.push((i, q));
-                layout.plane[i] = Some((0.35 * lf * s1, 0.35 * lf * s2));
+                layout.plane[i] = Some((0.24 * lf * s1, 0.24 * lf * s2));
             }
         }
         if t.rotate {
@@ -270,11 +269,10 @@ fn shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
             let arc = |span: f64| -> Vec<Pos2> {
                 (-8..=8).filter_map(|n| proj.to_screen(c + (e1 * (th0 + span * f64::from(n) / 8.0).cos() + e2 * (th0 + span * f64::from(n) / 8.0).sin()) * rad)).collect()
             };
-            let handle = arc(0.26);
+            let handle = arc(0.36);
             // Seen edge-on, the arc is a line too short to use.
             let span = handle.first().zip(handle.last()).map_or(0.0, |(a, b)| a.distance(*b));
             if handle.len() == 17 && span > 14.0 {
-                s.guides.push(arc(0.75));
                 s.rings.push((i, handle));
                 layout.ring[i] = Some((th0, rad));
             }
@@ -288,13 +286,13 @@ fn hit(s: &Shapes, p: Pos2) -> Option<Handle> {
     if s.ball.distance(p) < HIT_TOLERANCE {
         return Some(Handle::Ball);
     }
-    if let Some((i, ..)) = s.arrows.iter().find(|(_, a, b)| seg_dist(p, *a, *b) < 6.0) {
+    if let Some((i, ..)) = s.arrows.iter().find(|(_, a, b)| seg_dist(p, *a, *b) < 8.0) {
         return Some(Handle::Axis(*i));
     }
     if let Some((i, _)) = s.planes.iter().find(|(_, q)| in_quad(p, q)) {
         return Some(Handle::Plane(*i));
     }
-    s.rings.iter().find(|(_, pts)| pts.windows(2).any(|w| seg_dist(p, w[0], w[1]) < 5.0)).map(|(i, _)| Handle::Ring(*i))
+    s.rings.iter().find(|(_, pts)| pts.windows(2).any(|w| seg_dist(p, w[0], w[1]) < 8.0)).map(|(i, _)| Handle::Ring(*i))
 }
 
 /// Millimetres per screen pixel at a point.
@@ -378,32 +376,37 @@ pub fn show(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::I
     let hovered = if state.is_none() { pointer.filter(|_| ui.rect_contains_pointer(proj.rect)).and_then(|p| hit(&sh, p)) } else { None };
     let active = state.map(|s| s.handle).or(hovered);
     let hot = |h: Handle| active == Some(h);
-    // Smpl3D (as Shapr3D): white handles with a grey outline and a soft shadow; the one under
-    // the pointer turns the accent. A thin line in each axis colour runs from the centre to its
-    // arrow, so X, Y and Z can still be told apart.
-    let fill = |h: Handle| if hot(h) { tk.accent } else { Color32::WHITE };
-    let edge = Color32::from_gray(80);
-    for g in &sh.guides {
-        painter.add(Shape::line(g.clone(), Stroke::new(1.2, Color32::from_white_alpha(60))));
-    }
-    for (i, a, _) in &sh.arrows {
-        painter.line_segment([sh.ball, *a], Stroke::new(1.5, tk.axes()[(*i).min(2)]));
+    // Smpl3D: three kinds of handle, each drawn one way and kept apart from the others. An arrow
+    // moves along its axis; a small tile in the corner by the centre slides in its plane; a
+    // short band with a knob, out beyond the tiles, turns about its axis. Axis colours (X red,
+    // Y green, Z blue) lifted towards white so blue reads on a selected body, each over a dark
+    // outline; the one under the pointer goes white.
+    let outline = Color32::from_black_alpha(110);
+    let axis = |i: usize, on: bool| tk.axes()[i.min(2)].lerp_to_gamma(Color32::WHITE, if on { 0.85 } else { 0.25 });
+    for (i, q) in &sh.planes {
+        let on = hot(Handle::Plane(*i));
+        let tile: Vec<Pos2> = q.iter().copied().collect();
+        let c = axis(*i, on);
+        painter.add(Shape::convex_polygon(tile, c.gamma_multiply(if on { 0.8 } else { 0.45 }), Stroke::new(1.2, c)));
     }
     for (i, pts) in &sh.rings {
-        curved_arrow(painter, pts, fill(Handle::Ring(*i)), edge);
-    }
-    for (i, q) in &sh.planes {
-        let tile: Vec<Pos2> = q.iter().copied().collect();
-        let shadow: Vec<Pos2> = tile.iter().map(|p| *p + vec2(0.0, 1.5)).collect();
-        painter.add(Shape::convex_polygon(shadow, Color32::from_black_alpha(60), Stroke::NONE));
-        painter.add(Shape::convex_polygon(tile, fill(Handle::Plane(*i)), Stroke::new(1.5, edge)));
+        let on = hot(Handle::Ring(*i));
+        let c = axis(*i, on);
+        painter.add(Shape::line(pts.clone(), Stroke::new(6.0, outline)));
+        painter.add(Shape::line(pts.clone(), Stroke::new(3.5, c)));
+        if let Some(mid) = pts.get(pts.len() / 2) {
+            painter.circle_filled(*mid, 7.0, outline);
+            painter.circle_filled(*mid, 5.5, c);
+        }
     }
     for (i, a, b) in &sh.arrows {
-        fat_arrow(painter, *a, *b, fill(Handle::Axis(*i)), edge, false);
+        let on = hot(Handle::Axis(*i));
+        painter.line_segment([sh.ball, *a], Stroke::new(1.5, axis(*i, on).gamma_multiply(0.6)));
+        crate::smpl3d::draw_arrow(painter, *a, *b, false, axis(*i, on));
     }
-    let bc = if hot(Handle::Ball) { tk.accent } else { Color32::WHITE };
-    painter.circle_filled(sh.ball + vec2(0.0, 1.5), 7.0, Color32::from_black_alpha(60));
-    painter.circle(sh.ball, 6.5, bc, Stroke::new(1.5, edge));
+    let on = hot(Handle::Ball);
+    painter.circle_filled(sh.ball, if on { 7.5 } else { 6.5 }, outline);
+    painter.circle_filled(sh.ball, if on { 6.0 } else { 5.0 }, if on { tk.accent } else { Color32::WHITE });
     let p = pointer?;
     active?;
     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
@@ -491,69 +494,6 @@ pub fn show(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::I
         ui.data_mut(|d| d.insert_temp(id, st));
     }
     Some(Drag { handle: st.handle, change, started, done })
-}
-
-/// A curved two-way arrow along `pts`: a thick white band, outlined, with a head at each end.
-fn curved_arrow(painter: &egui::Painter, pts: &[Pos2], fill: Color32, edge: Color32) {
-    let (Some(&a0), Some(&a1), Some(&b1), Some(&b0)) = (pts.first(), pts.get(1), pts.get(pts.len().saturating_sub(2)), pts.last()) else { return };
-    if pts.len() < 4 {
-        return;
-    }
-    // The band stops short of the heads, which point along the arc's ends.
-    let head = |tip: Pos2, from: Pos2| -> Option<[Pos2; 3]> {
-        let u = (tip - from).normalized();
-        if !u.x.is_finite() {
-            return None;
-        }
-        let n = vec2(-u.y, u.x);
-        let base = tip - u * 3.0;
-        Some([tip + u * 8.0, base + n * 6.5, base - n * 6.5])
-    };
-    let band = &pts[1..pts.len() - 1];
-    let shadow: Vec<Pos2> = band.iter().map(|p| *p + vec2(0.0, 1.5)).collect();
-    painter.add(Shape::line(shadow, Stroke::new(7.5, Color32::from_black_alpha(50))));
-    painter.add(Shape::line(band.to_vec(), Stroke::new(7.0, edge)));
-    for h in [head(a0, a1), head(b0, b1)].into_iter().flatten() {
-        painter.add(Shape::convex_polygon(h.to_vec(), fill, Stroke::new(1.3, edge)));
-    }
-    painter.add(Shape::line(band.to_vec(), Stroke::new(4.4, fill)));
-}
-
-/// A chunky arrow from `a` to `b` (a head at both ends when `both`), filled and outlined, with
-/// a soft shadow: Shapr3D's handles.
-fn fat_arrow(painter: &egui::Painter, a: Pos2, b: Pos2, fill: Color32, edge: Color32, both: bool) {
-    let v = b - a;
-    let len = v.length();
-    if len < 4.0 {
-        return;
-    }
-    let u = v / len;
-    let n = vec2(-u.y, u.x);
-    let head = 11.0f32.min(len * 0.45);
-    let (w, hw) = (2.6, 6.5);
-    let tail = if both { a + u * head } else { a };
-    let neck = b - u * head;
-    let mut outline = Vec::new();
-    if both {
-        outline.extend([a, tail + n * hw, tail + n * w]);
-    } else {
-        outline.extend([a + n * w]);
-    }
-    outline.extend([neck + n * w, neck + n * hw, b, neck - n * hw, neck - n * w]);
-    if both {
-        outline.extend([tail - n * w, tail - n * hw]);
-    } else {
-        outline.push(a - n * w);
-    }
-    let shadow: Vec<Pos2> = outline.iter().map(|p| *p + vec2(0.0, 1.5)).collect();
-    // Not convex: drawn as a closed path over a filled shaft and heads.
-    painter.add(Shape::closed_line(shadow, Stroke::new(3.0, Color32::from_black_alpha(50))));
-    painter.add(Shape::convex_polygon(vec![tail + n * w, neck + n * w, neck - n * w, tail - n * w], fill, Stroke::NONE));
-    painter.add(Shape::convex_polygon(vec![neck + n * hw, b, neck - n * hw], fill, Stroke::NONE));
-    if both {
-        painter.add(Shape::convex_polygon(vec![tail - n * hw, a, tail + n * hw], fill, Stroke::NONE));
-    }
-    painter.add(Shape::closed_line(outline, Stroke::new(1.3, edge)));
 }
 
 /// A 3×3 rotation (rows) about a unit axis.

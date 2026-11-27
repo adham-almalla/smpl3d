@@ -1293,6 +1293,8 @@ fn right_click_on_a_plane_offers_a_sketch_on_it() {
     for (plane, axis) in [("XY", Vec3::Z), ("XZ", Vec3::Y), ("YZ", Vec3::X)] {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
+        // Smpl3D keeps the origin planes out of the view until one is picked: this design's are on.
+        h.app.set_origin_shown(true);
         h.settle();
         let p = h.at(&json!({"plane": plane})).unwrap();
         h.call("ui.menu", json!({"x": p[0], "y": p[1]}));

@@ -101,6 +101,12 @@ pub(crate) fn chained(app: &SolveApp) -> Option<(Vec<String>, Mat)> {
     (!is_identity(&m)).then(|| (bodies_of(app, d), m))
 }
 
+/// Whether the Move dialog `d` (taken out of the app while its window draws) moves its bodies
+/// at all so far: an earlier type's move, or the current type's own.
+pub(crate) fn moves_anything(app: &SolveApp, d: &Dialog) -> bool {
+    chain(d).is_some() || made(app, d).is_some_and(|m| !is_identity(&m))
+}
+
 /// Whether the triad is being dragged in a Move dialog (`drag` keeps the values it began from).
 pub(crate) fn dragging(app: &SolveApp) -> bool {
     app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Move { .. }) && d.extra.contains_key("drag0"))
