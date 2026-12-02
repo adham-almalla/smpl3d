@@ -116,12 +116,17 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     NavPreset {
         id: SHAPR3D_NAV,
         label: "Shapr3D",
-        help: "Right drag orbits, Shift+right drag or middle drag pans; on a trackpad, swipe orbits and Shift+swipe pans",
+        help: "Right drag orbits, Shift+right drag, Cmd+right drag or middle drag pans; on a trackpad, swipe orbits and Shift+swipe pans",
         reverse_zoom: false,
         reverse_drag_zoom: false,
         middle_double_click: None,
         right_drag_orbits: Some(true),
-        bindings: &[bind(Right, NavKeys::SHIFT, Pan), bind(Middle, NavKeys::NONE, Pan), bind(Right, NavKeys::NONE, Orbit)],
+        bindings: &[
+            bind(Right, NavKeys::SHIFT, Pan),
+            bind(Right, NavKeys::CTRL, Pan),
+            bind(Middle, NavKeys::NONE, Pan),
+            bind(Right, NavKeys::NONE, Orbit),
+        ],
     },
     NavPreset {
         id: "fusion",
@@ -8993,6 +8998,17 @@ mod tests {
         let mut other = SolveApp::new(smpl3d_engine::Session::default(), Default::default());
         other.load_prefs(&app.prefs());
         assert_eq!(other.preferences.nav, "blender");
+    }
+
+    #[test]
+    fn shapr3d_preset_pans_on_cmd_and_shift_right_drag() {
+        let mut app = SolveApp::new(smpl3d_engine::Session::default(), Default::default());
+        set(&mut app, &json!({"nav": SHAPR3D_NAV})).unwrap();
+        let cmd = Modifiers { command: true, mac_cmd: true, ..Default::default() };
+        let shift = Modifiers { shift: true, ..Default::default() };
+        assert_eq!(nav_mode(&app, NavButton::Right, cmd), Some(NavMode::Pan), "Cmd+right drag pans, as in Shapr3D");
+        assert_eq!(nav_mode(&app, NavButton::Right, shift), Some(NavMode::Pan));
+        assert_eq!(nav_mode(&app, NavButton::Right, Modifiers::default()), Some(NavMode::Orbit));
     }
 
     #[test]
