@@ -283,6 +283,35 @@ fn mesh_shells_within(solid: &Solid, deflection: Deflection) -> Vec<MeshedShell>
         .collect()
 }
 
+/// Whether `pm`, a mesh of a face on `surface`, has a point farther outside the box of the
+/// surface's control points than that box's diagonal. A B-spline (and a NURBS surface, its
+/// weights positive) lies in the hull of its control points over its whole domain, so such a
+/// point is the spline's continuation past its domain: a trim loop projected across the wrong
+/// part of its surface (a thread's helical flank) filled that continuation, ten thousand times
+/// the body. Other surfaces never count: an analytic face may rightly reach far beyond its
+/// edges (a long cylinder with a small hole in it is bounded by the hole alone).
+pub(crate) fn runs_off_its_surface(pm: &PolygonMesh, surface: &mt::Surface) -> bool {
+    let mut hull = Aabb3::EMPTY;
+    match surface {
+        mt::Surface::BSplineSurface(s) => s.control_points().iter().flatten().for_each(|p| hull.add(from_p3(*p))),
+        mt::Surface::NurbsSurface(s) => {
+            for v in s.control_points().iter().flatten() {
+                if !(v.w > 0.0) {
+                    return false;
+                }
+                hull.add(Vec3::new(v.x / v.w, v.y / v.w, v.z / v.w));
+            }
+        }
+        _ => return false,
+    }
+    let diagonal = hull.diagonal();
+    if hull.is_empty() || !diagonal.is_finite() {
+        return false;
+    }
+    let reach = hull.inflated(diagonal);
+    pm.positions().iter().any(|p| !reach.contains(from_p3(*p)))
+}
+
 /// A face's triangles (corner positions and normals, in the mesh's winding) with every edge
 /// whose middle sags more than `tol` from the surface split there, found through the mesh's
 /// surface parameters. A split depends on the edge alone, so neighbours stay conforming.
@@ -1303,6 +1332,11 @@ impl Body {
             let solid_faces: Vec<&mt::Face> = self.solid.face_iter().collect();
             for (fi, face) in meshed.iter().flat_map(|s| s.face_iter()).enumerate() {
                 let Some(pm) = face.surface() else { continue };
+                // A face meshed off its spline's domain is left out (and so counted as not
+                // meshed) rather than shown: see `runs_off_its_surface`.
+                if solid_faces.get(fi).is_some_and(|sf| runs_off_its_surface(&pm, &sf.surface())) {
+                    continue;
+                }
                 let flip = !face.orientation();
                 let base = u32::try_from(out.positions.len()).unwrap_or(u32::MAX);
                 // Curved faces: split triangles that cut through the surface.

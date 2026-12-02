@@ -554,9 +554,10 @@ impl PolyBoundaryPiece {
                 poly_edge.into_iter().take(n)
             })
             .collect();
-        let walk = |mut bdry3d: Vec<Point3>| -> Option<Vec<Point2>> {
+        // Smpl3D: `start` is the first point's hint (`None`: an unhinted search).
+        let walk = |mut bdry3d: Vec<Point3>, start: Option<(f64, f64)>| -> Option<Vec<Point2>> {
             bdry3d.push(bdry3d[0]);
-            let mut previous = None;
+            let mut previous = start;
             bdry3d
                 .into_iter()
                 .flat_map(|pt| {
@@ -593,15 +594,38 @@ impl PolyBoundaryPiece {
         // unmeshed. When the walk fails, it is tried once more from the first point an unhinted
         // search finds. A walk that succeeds is kept as it is (where a loop starts decides how
         // it is laid out across a periodic surface's seam).
-        let mut vec = match walk(bdry3d.clone()) {
-            Some(vec) => vec,
+        let (mut vec, bdry3d) = match walk(bdry3d.clone(), None) {
+            Some(vec) => (vec, bdry3d),
             None => {
                 let start = bdry3d.iter().skip(1).position(|pt| sp(surface, *pt, None, accept).is_some())? + 1;
                 let mut rotated = bdry3d;
                 rotated.rotate_left(start);
-                walk(rotated)?
+                (walk(rotated.clone(), None)?, rotated)
             }
         };
+        // Smpl3D: on a surface without periods a loop that does not close in (u, v) (its last
+        // point is not its first) is closed as if it ran across a periodic seam, round the far
+        // side of the whole domain. When the first point's unhinted search settled off the
+        // domain, or off the point, that is the search's mistake, not a seam: on a thread's
+        // helical flank, written as one spline over many turns, it landed a turn or two away
+        // and off the knot domain, and the face's mesh filled the spline's continuation,
+        // hundreds of metres across. The walk is then taken again from where it came back to,
+        // and kept when that closes it. A first point found on the domain is kept as it was (a
+        // loop round a spline that closes on itself at a corner starts and ends apart).
+        if up.is_none() && vp.is_none() {
+            let gap = |vec: &[Point2]| match (vec.first(), vec.last()) {
+                (Some(a), Some(b)) => a.distance(*b),
+                _ => 0.0,
+            };
+            let on_point = |p: Point2| bdry3d.first().is_some_and(|q| surface.subs(p.x, p.y).distance(*q) <= accept);
+            let misplaced = |p: Point2| !in_domain(surface, (p.x, p.y)) || !on_point(p);
+            if gap(&vec) >= 1.0e-3 && vec.first().is_some_and(|p| misplaced(*p)) {
+                let back = vec.last().map(|p| (p.x, p.y));
+                if let Some(again) = walk(bdry3d, back).filter(|again| gap(again) < 1.0e-3) {
+                    vec = again;
+                }
+            }
+        }
         let grav = vec.iter().fold(Point2::origin(), |g, p| g + p.to_vec()) / vec.len() as f64;
         if let (Some(up), Some((u0, _))) = (up, urange) {
             let quot = f64::floor((grav.x - u0) / up);

@@ -141,6 +141,13 @@ Changes:
   This prevents huge arbitrary pole parameters from corrupting trimmed meshes (#796),
   while retaining genuine extrapolation for unbounded planes. Work is bounded to four
   endpoint evaluations per projected point; no search or tessellation tolerance is relaxed.
+- `tessellation/triangulation.rs`: on a surface without periods, a boundary loop that does not
+  close in (u, v) because its first point's unhinted search landed off the domain or off the
+  point is walked again from the parameters the walk came back to, and kept when that closes it.
+  On a thread's helical flank written as one spline over many turns, the first point landed a
+  turn away and off the knot domain, the open loop was closed round the whole domain as if
+  across a periodic seam, and the face's mesh filled the spline's continuation (imported thread
+  nuts hundreds of metres across, with negative volumes).
 - `tessellation/triangulation.rs`: a boundary loop is projected onto its surface point by point,
   each searched from the one before; the first has no hint. When that walk fails, it is tried
   once more from the first point an unhinted search finds. An unhinted search can miss a point
