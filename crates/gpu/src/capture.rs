@@ -443,6 +443,7 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
         }
     }
     let alpha = |a: f32| (a.clamp(0.0, 1.0) * 255.0).round() as u8;
+    sc.under_ground = scene.grid_ground;
     for l in &scene.grid {
         let col = sc.color([l.color.0, l.color.1, l.color.2, alpha(l.alpha)]);
         for w in l.points.windows(2) {

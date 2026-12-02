@@ -71,8 +71,12 @@ pub struct SceneLine {
 pub struct Scene {
     pub meshes: Vec<SceneMesh>,
     pub lines: Vec<SceneLine>,
-    /// The ground grid: drawn under everything (the model hides it; it never hides the model).
+    /// The grid: drawn under everything (the model hides it; it never hides the model), or at
+    /// its true depth when `grid_ground`.
     pub grid: Vec<SceneLine>,
+    /// `grid` lies on the ground (not on an open sketch's plane): drawn at its true depth, over
+    /// the parts below the ground, as the viewport draws it.
+    pub grid_ground: bool,
     /// Background gradient top → bottom.
     pub background: Option<(Rgb, Rgb)>,
     /// Scene radius for clipping planes.

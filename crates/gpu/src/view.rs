@@ -480,9 +480,13 @@ pub struct GpuScene {
     pub ghost: Vec<u8>,
     /// Translucent triangles drawn through everything (a cut's tool body).
     pub xray: Vec<u8>,
-    /// Lines drawn first, under everything (the ground grid: the model hides it, it never
-    /// hides the model).
+    /// Lines drawn first, under everything (a sketch's grid on its plane: the model hides it,
+    /// it never hides the model).
     pub under: Vec<u8>,
+    /// `under` is the ground grid: drawn at its true depth after the opaque model instead, so a
+    /// part above the ground hides it and a part below the ground shows it across its faces,
+    /// and the ground reads as a plane from every side.
+    pub under_ground: bool,
     /// Origin and construction planes (translucent, like `trans`) and their axes (lines, like
     /// `lines`): reference geometry, never cut away by a section (#1229).
     pub guide_trans: Vec<u8>,
@@ -1622,6 +1626,8 @@ struct Batches {
     ghost: Option<Batch>,
     xray: Option<Batch>,
     under: Option<Batch>,
+    /// [`GpuScene::under_ground`].
+    under_ground: bool,
     guide_trans: Option<Batch>,
     guide_lines: Option<Batch>,
     planned: Vec<PlannedDraw>,
@@ -1709,6 +1715,7 @@ impl Batches {
             self.ghost = own("sc_ghost", &sc.ghost, TRI_SIZE);
             self.xray = own("sc_xray", &sc.xray, TRI_SIZE);
             self.under = own("sc_under", &sc.under, LINE_SIZE);
+            self.under_ground = sc.under_ground;
             self.guide_trans = own("sc_guide_trans", &sc.guide_trans, TRI_SIZE);
             self.guide_lines = own("sc_guide_lines", &sc.guide_lines, LINE_SIZE);
             let blocks: Vec<&BlockGpu> = self.block_order.iter().filter_map(|k| self.blocks.get(k)).collect();
@@ -3603,10 +3610,11 @@ impl Renderer {
             Self::draw_over(res, pass, sk, h, pv, m, &tris, &lines);
             return;
         }
-        pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
-        lines(pass, &res.overlay, &m.under);
-        pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);
-        lines(pass, &res.overlay, &sk.under);
+        // Lines under everything; the ground grid comes after the opaque model instead.
+        for b in [m, sk].into_iter().filter(|b| !b.under_ground) {
+            pass.set_bind_group(0, scene_bind(b, &res.bind), &[]);
+            lines(pass, &res.overlay, &b.under);
+        }
         pass.set_bind_group(1, &res.access_bind, &[]);
         pass.set_bind_group(2, &res.ao.maps.bind, &[]);
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
@@ -3744,6 +3752,12 @@ impl Renderer {
             }
         }
         tris(pass, &res.tri_hl, &h.tris);
+        // The ground grid at its own depth, over the parts below the ground; never cut by a
+        // section, like the reference planes.
+        for b in [m, sk].into_iter().filter(|b| b.under_ground) {
+            pass.set_bind_group(0, scene_bind(b, &res.bind), &[]);
+            lines(pass, &res.guide_line, &b.under);
+        }
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
         lines(pass, &res.line, &m.lines);
         pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);

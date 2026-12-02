@@ -1748,6 +1748,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // now drawn in pieces, each as faint as the fade makes it there, and the grid is gone
         // before its own edge, which is therefore never seen.
         let fade = GridFade::new(app.cam.half_height(), slant, ext, far_reach);
+        sc.under_ground = sketch_plane.is_none();
         let (grid, grid_major) = (c4(tk.grid), c4(tk.grid_major));
         // Near a switch of the spacing the outgoing and incoming levels cross-fade (#9570), each
         // line on its own place on the plane: the grid's centre on each axis, from the plane's
