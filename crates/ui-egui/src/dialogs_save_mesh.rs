@@ -797,6 +797,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn the_lay_flat_preference_reaches_the_export() {
+        let mut app = SolveApp::new(smpl3d_engine::Session::default(), Default::default());
+        app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Part"})).unwrap();
+        let path = std::env::temp_dir().join(format!("smpl3d-lay-flat-{}.stl", std::process::id()));
+        let path = path.to_string_lossy().into_owned();
+        assert!(app.preferences.slicer_lay_flat && app.session.lay_unmarked_flat);
+        app.preferences.slicer_lay_flat = false;
+        app.run("file.save_mesh", json!({"path": path, "bodies": ["Part"]})).unwrap();
+        assert!(!app.session.lay_unmarked_flat, "off keeps the old export as it lies");
+        app.preferences.slicer_lay_flat = true;
+        app.run("file.save_mesh", json!({"path": path, "bodies": ["Part"]})).unwrap();
+        assert!(app.session.lay_unmarked_flat);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn the_launcher_gets_the_flag_on_a_send_and_after_a_start_even_when_the_preference_is_off() {
         use std::os::unix::fs::PermissionsExt;
         let ctx = egui::Context::default();

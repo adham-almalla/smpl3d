@@ -3,7 +3,8 @@
 //! turned so the face points down, its centre of mass moved onto the world origin in X and Y,
 //! and the face moved onto Z = 0: one rigid transform, applied once. The design and its timeline
 //! are not touched. Each body is placed on its own, so several land on the origin together and
-//! the slicer arranges them.
+//! the slicer arranges them. A body without a print face is laid on its largest flat face it can
+//! stand on (`Session::lay_unmarked_flat`, on by default), and the reply names it in `laid_flat`.
 
 use serde_json::Value;
 use smpl3d_doc::{ModelState, PrintFace};
@@ -19,7 +20,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("body.print_face", "Pri
     
     .contract(&PRINT_FACE_CONTRACT)
     .output(crate::schema::output_schema_for::<PrintFaceResult>)
-    .params("body: its name; point?: [x, y, z] on a flat face of it, in mm (omit to clear) → {body, face?}: marks the face a slicer export (file.send_to_slicer, file.save_mesh with slicer, file.open_in_easyprint) lays the body on: turned so the face points down at Z = 0, the centre of mass over the origin. One per body, replacing the last; flat faces of solid bodies only. A print face that is gone or no longer flat is reported in the export's warnings, and the body exported as it lies")];
+    .params("body: its name; point?: [x, y, z] on a flat face of it, in mm (omit to clear) → {body, face?}: marks the face a slicer export (file.send_to_slicer, file.save_mesh with slicer, file.open_in_easyprint) lays the body on: turned so the face points down at Z = 0, the centre of mass over the origin. One per body, replacing the last; flat faces of solid bodies only. A print face that is gone or no longer flat is reported in the export's warnings, and the body exported as it lies. A body without one is laid on the largest flat face it can stand on, named in the export's `laid_flat` (unless the Lay Flat preference is off: then it is exported as it lies)")];
 
 const PRINT_FACE_CONTRACT: crate::schema::TypedContract<crate::schema::print_face::PrintFaceParams> = crate::schema::TypedContract::new();
 
@@ -56,6 +57,8 @@ fn print_face(s: &mut Session, p: &Value) -> Result<Value> {
 #[derive(Debug, Default)]
 pub(super) struct Laid {
     pub bodies: Vec<String>,
+    /// Of `bodies`, those without a print face, laid on their largest flat face.
+    pub flat: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -65,6 +68,9 @@ impl Laid {
         let Some(obj) = out.as_object_mut() else { return };
         if !self.bodies.is_empty() {
             obj.insert("print_faces".into(), serde_json::json!(self.bodies));
+        }
+        if !self.flat.is_empty() {
+            obj.insert("laid_flat".into(), serde_json::json!(self.flat));
         }
         if !self.warnings.is_empty() {
             obj.insert("warnings".into(), serde_json::json!(self.warnings));
@@ -110,9 +116,13 @@ pub(super) fn lay_on_print_faces(s: &Session, state: &mut ModelState, bodies: &[
             }
             continue;
         }
-        let face = match s.doc.print_face(state, b) {
+        let (face, flat) = match s.doc.print_face(state, b) {
+            None if s.lay_unmarked_flat => match smpl3d_doc::lay_flat_face(b) {
+                Some(face) => (face, true),
+                None => continue,
+            },
             None => continue,
-            Some(Ok(face)) => face,
+            Some(Ok(face)) => (face, false),
             Some(Err(e)) => {
                 laid.warnings.push(format!("`{}` was exported as it lies: {e}", b.name));
                 continue;
@@ -125,14 +135,17 @@ pub(super) fn lay_on_print_faces(s: &Session, state: &mut ModelState, bodies: &[
                 continue;
             }
         };
-        moves.push((i, bed_matrix(face, centre)));
+        moves.push((i, bed_matrix(face, centre), flat));
     }
-    for (i, m) in moves {
+    for (i, m, flat) in moves {
         let Some(b) = state.bodies.get_mut(i) else { continue };
         match smpl3d_kernel::transform_matrix(&b.body, m) {
             Ok(body) => {
                 b.body = body;
                 laid.bodies.push(b.name.clone());
+                if flat {
+                    laid.flat.push(b.name.clone());
+                }
             }
             Err(e) => laid.warnings.push(format!("`{}` was exported as it lies: {e}", b.name)),
         }
@@ -257,8 +270,9 @@ mod tests {
     }
 
     #[test]
-    fn without_a_print_face_the_body_is_exported_as_it_lies() {
+    fn without_a_print_face_the_body_is_exported_as_it_lies_when_lay_flat_is_off() {
         let mut s = block();
+        s.lay_unmarked_flat = false;
         run(&mut s, "body.print_face", json!({"body": "Block", "point": [10, 5, 5]}));
         let reply = run(&mut s, "body.print_face", json!({"body": "Block"}));
         assert!(reply.get("face").is_none(), "{reply}");
@@ -266,6 +280,49 @@ mod tests {
         let (bbox, _, laid) = laid(&s);
         assert!(laid.bodies.is_empty() && laid.warnings.is_empty());
         assert!(near(bbox.min.x, 0.) && near(bbox.max.x, 20.) && near(bbox.min.z, 0.) && near(bbox.max.z, 5.), "{bbox:?}");
+    }
+
+    #[test]
+    fn without_a_print_face_a_body_is_laid_on_its_largest_flat_face() {
+        // Drawn standing on its 10 x 5 end, the box is laid on a 20 x 10 side.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 5, "width": 10, "height": 20, "corner": [30, 0, 7], "body_name": "Block"}));
+        let (bbox, centre, laid) = laid(&s);
+        assert_eq!(laid.bodies, ["Block"]);
+        assert_eq!(laid.flat, ["Block"]);
+        assert!(laid.warnings.is_empty(), "{:?}", laid.warnings);
+        assert!(near(bbox.min.z, 0.) && near(bbox.max.z, 5.), "{bbox:?}");
+        assert!(near(centre.x, 0.) && near(centre.y, 0.), "{centre:?}");
+        let mut out = json!({});
+        laid.report(&mut out);
+        assert_eq!(out["laid_flat"], json!(["Block"]), "{out}");
+        assert_eq!(out["print_faces"], json!(["Block"]), "{out}");
+    }
+
+    #[test]
+    fn a_body_drawn_on_its_largest_face_stays_the_way_up_it_was_drawn() {
+        // The top and the bottom are as large as each other: the bottom, pointing down, is kept.
+        let (bbox, centre, laid) = laid(&block());
+        assert_eq!(laid.flat, ["Block"]);
+        assert!(near(bbox.min.z, 0.) && near(bbox.max.z, 5.), "{bbox:?}");
+        assert!(near(bbox.max.x - bbox.min.x, 20.) && near(bbox.max.y - bbox.min.y, 10.), "{bbox:?}");
+        assert!(near(centre.x, 0.) && near(centre.y, 0.) && near(centre.z, 2.5), "{centre:?}");
+    }
+
+    #[test]
+    fn a_pocket_floor_is_not_a_face_the_body_can_stand_on() {
+        // A 40 x 40 x 10 block with a 38 x 38 pocket 5 deep from the top and a 36 x 36 one 4
+        // deep from the bottom. The pockets' floors (1444 and 1296 mm²) are the largest flat
+        // faces, but the walls stand past both; of the faces it can stand on, a 40 x 10 side
+        // (400 mm²) beats the bottom's rim (304) and the top's (156).
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Frame"}));
+        run(&mut s, "solid.box", json!({"length": 38, "width": 38, "height": 6, "corner": [1, 1, 5], "operation": "cut"}));
+        run(&mut s, "solid.box", json!({"length": 36, "width": 36, "height": 4, "corner": [2, 2, -1], "operation": "cut"}));
+        let world = s.world_state();
+        let frame = world.body("Frame").expect("Frame");
+        let face = smpl3d_doc::lay_flat_face(frame).expect("a face to stand on");
+        assert!(near(face.normal.z, 0.) && near(face.normal.len(), 1.), "{face:?}");
     }
 
     #[test]

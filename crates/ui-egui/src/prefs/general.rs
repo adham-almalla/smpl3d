@@ -108,6 +108,14 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 });
                 ui_kit::help_icon(ui, &tip);
             });
+            ui.horizontal(|ui| {
+                let (flat, tip) = (app.tr("ui.slicer_lay_flat").to_string(), app.tr("ui.slicer_lay_flat_tip").to_string());
+                let width = (ui.available_width() - t.space_16 - ui.spacing().item_spacing.x).max(0.0);
+                ui.allocate_ui_with_layout(egui::vec2(width, t.control_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui_kit::checkbox(ui, &flat, &mut app.preferences.slicer_lay_flat).on_hover_text(&tip);
+                });
+                ui_kit::help_icon(ui, &tip);
+            });
             ui_kit::settings_form(ui, labels, |ui| {
                 ui_kit::settings_row_help(ui, app.tr("prefs.print_face_highlight"), app.tr("prefs.print_face_highlight_tip"), |ui| {
                     ui_kit::settings_control_width(ui, t.space_24 * 10.0, |ui| {

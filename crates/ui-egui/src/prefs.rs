@@ -1423,6 +1423,9 @@ preference_settings! {
     send_slicer: String = String::new();
     /// Slicers that can load a file into the window that is already open do so (default on).
     slicer_single_instance: bool = true, 0;
+    /// A slicer export lays a body without a print face on its largest flat face (default on);
+    /// off, it goes out as it lies, as before (`Session::lay_unmarked_flat`).
+    slicer_lay_flat: bool = true, 0;
     /// How strongly a print face stands out in the viewport (#8429): the share of the section
     /// colour in its tint, 0 to 1; its outline follows. 0 draws no highlight.
     print_face_highlight: f32 = 0.2, PAGE_GENERAL, accept(0.0..=1.0);

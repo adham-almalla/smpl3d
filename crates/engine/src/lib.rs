@@ -486,6 +486,9 @@ pub struct Session {
     /// How the host uploads a model to EasyPrint (`file.open_in_easyprint`); `None`: it can't. It
     /// belongs to the session like `param_check`, so it survives opening and starting designs.
     pub easyprint_upload: Option<EasyPrintUpload>,
+    /// A slicer export lays a body without a print face on its largest flat face (the default);
+    /// off, it is exported as it lies, as before. It belongs to the session like `param_check`.
+    pub lay_unmarked_flat: bool,
     /// After a live frame: its sketch, the document it left and the revision. Its links were
     /// brought up to date by that frame, so the gesture's next frame needn't project them again
     /// while nothing else has run (#3222).
@@ -723,6 +726,7 @@ impl Session {
             auto_project: true,
             param_check: schema::ParamCheck::Off,
             easyprint_upload: None,
+            lay_unmarked_flat: true,
             live_links: None,
             active_component: 0,
             active_occurrence_path: None,
@@ -779,6 +783,7 @@ impl Session {
         let single_surface_analysis = self.single_surface_analysis;
         let param_check = self.param_check;
         let easyprint_upload = self.easyprint_upload.take();
+        let lay_unmarked_flat = self.lay_unmarked_flat;
         let render_viewport = self.render_viewport.clone();
         let render_jobs = self.render_jobs.scratch();
         let checkpoints = std::mem::take(&mut self.checkpoints);
@@ -793,6 +798,7 @@ impl Session {
         self.set_single_surface_analysis(single_surface_analysis);
         self.param_check = param_check;
         self.easyprint_upload = easyprint_upload;
+        self.lay_unmarked_flat = lay_unmarked_flat;
         self.render_viewport = render_viewport;
         self.render_jobs = render_jobs;
         self.checkpoints = checkpoints;
@@ -1726,6 +1732,7 @@ impl Session {
             auto_project: self.auto_project,
             param_check: self.param_check,
             easyprint_upload: self.easyprint_upload.clone(),
+            lay_unmarked_flat: self.lay_unmarked_flat,
             live_links: None,
             active_component: self.active_component,
             active_occurrence_path: self.active_occurrence_path.clone(),

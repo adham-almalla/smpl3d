@@ -1,0 +1,6 @@
+{
+  "en": {
+    "ui.slicer_lay_flat": "Lay bodies without a print face on their largest flat face",
+    "ui.slicer_lay_flat_tip": "When you send to a slicer, a body with no print face is turned onto the largest flat face it can stand on. Off: it goes out the way it was drawn."
+  }
+}

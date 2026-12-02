@@ -1169,6 +1169,10 @@ impl SolveApp {
         if matches!(id, "file.save_mesh" | "file.send_to_slicer") {
             smpl3d_engine::slicers::set_chosen_programs(&self.preferences.custom_slicers);
         }
+        // A body without a print face is laid flat for a slicer unless the preference is off.
+        if matches!(id, "file.save_mesh" | "file.send_to_slicer" | "file.open_in_easyprint") {
+            self.session.lay_unmarked_flat = self.preferences.slicer_lay_flat;
+        }
         if id == "timeline.play" {
             let reply = self.session.execute(id, &params).map_err(|e| e.to_string())?;
             let action = serde_json::from_value(reply["action"].clone()).map_err(|e| e.to_string())?;

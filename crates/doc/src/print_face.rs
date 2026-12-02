@@ -95,6 +95,48 @@ impl Document {
     }
 }
 
+/// The face a body without a print face is laid on: of the flat faces the body can stand on
+/// (none of it below the face's plane), the one with the most area on the bed. Faces on one
+/// plane count together, as the feet of a part do. Of faces as large as each other, the one
+/// pointing down most is taken, so a part drawn standing on the ground stays as drawn. `None`:
+/// a mesh body, or one with no flat face it can stand on.
+pub fn lay_flat_face(body: &ModelBody) -> Option<PrintFace> {
+    if body.body.is_mesh() {
+        return None;
+    }
+    let mesh = body.mesh();
+    let tolerance = 1e-6 * (1. + body.body.size());
+    let mut area = vec![Vec3::ZERO; body.body.face_count()];
+    for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
+        if let (Some(slot), Some([a, b, c])) = (area.get_mut(*f as usize), mesh.tri(t)) {
+            *slot += (b - a).cross(c - a);
+        }
+    }
+    // (first face, a point on the plane, outward normal, area), one per plane.
+    let mut planes: Vec<(usize, Vec3, Vec3, f64)> = Vec::new();
+    for (index, a) in area.iter().enumerate() {
+        let Some(plane) = body.body.planar_face(index) else { continue };
+        let Some(normal) = plane.normal().normalized() else { continue };
+        let outward = a.dot(normal);
+        if !(outward.abs() > 0.) {
+            continue;
+        }
+        let normal = if outward < 0. { -normal } else { normal };
+        let size = outward.abs() / 2.;
+        match planes.iter_mut().find(|p| p.2.dot(normal) > 1. - 1e-8 && (plane.origin - p.1).dot(normal).abs() <= tolerance) {
+            Some(p) => p.3 += size,
+            None => planes.push((index, plane.origin, normal, size)),
+        }
+    }
+    planes.retain(|(_, origin, normal, _)| mesh.positions.iter().all(|p| (*p - *origin).dot(*normal) <= tolerance));
+    let largest = planes.iter().map(|p| p.3).fold(0., f64::max);
+    let best = planes
+        .iter()
+        .filter(|p| p.3 >= largest * (1. - 1e-6))
+        .min_by(|a, b| a.2.z.total_cmp(&b.2.z).then(a.0.cmp(&b.0)))?;
+    Some(PrintFace { index: best.0, point: best.1, normal: best.2 })
+}
+
 /// A face name without the copy instance at its end (`F1:+x@F2.1` is `F1:+x`; a copy of a copy,
 /// `F1:+x@F2.1@F5.1`, is `F1:+x@F2.1`).
 fn without_last_instance(n: &str) -> &str {
