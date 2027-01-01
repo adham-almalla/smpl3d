@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Side Panel</title>
+  <path d="M14 12L50 12Q56 12 56 18L56 46Q56 52 50 52L14 52Q8 52 8 46L8 18Q8 12 14 12Z" fill="none" stroke="currentColor" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M38 12L38 52" fill="none" stroke="#236ead" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

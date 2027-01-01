@@ -1,17 +1,5 @@
-/target*/
-/plan/
-/dist/
-*~
+/target
+/package
+/smpl3d
+/smpl3d.zip
 .DS_Store
-*.swp
-/.claude/worktrees/
-/target-snapshot
-__pycache__/
-.vscode/
-
-# cargo-mutants output (docs/mutation-testing.md)
-mutants.out*/
-
-# external corpus downloads (cargo xtask external-corpus, #1397): fetched at test time,
-# hash-pinned in tests/external-corpus.toml; never commit case data
-/corpus/

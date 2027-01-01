@@ -1,0 +1,7 @@
+[package]
+name = "pack"
+version = "1.0.0"
+edition = "2024"
+
+[dependencies]
+wit-component = { version = "0.262", default-features = false }

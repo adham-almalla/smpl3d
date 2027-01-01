@@ -1,0 +1,12 @@
+{
+ "format": "solidcraft-theme/1",
+ "name": "Smpl3D Light",
+ "base": "light",
+ "colors": {},
+ "radii": {
+  "radius_sm": 6,
+  "radius_md": 8,
+  "radius_lg": 12,
+  "radius_xl": 16
+ }
+}
